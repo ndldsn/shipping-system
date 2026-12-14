@@ -42,7 +42,7 @@ jobs:
         with:
           images: "${{ secrets.DOCKERHUB_USERNAME }}/shipping-system-${{ matrix.service }}"
           flavor: "latest=auto"
-          tags: "type=raw,value=latest,enable={{ is_default_branch('main') }}\ntype=ref,event=branch,prefix=v\ntype=semver,pattern=v{{version}},value={{version}}\ntype=sha,format=short"
+          tags: "type=semver,pattern=v{{version}},value={{version}}\ntype=sha,format=short"
 
       - name: Build & push (amd64 + arm64)
         uses: docker/build-push-action@v6

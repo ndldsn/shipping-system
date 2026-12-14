@@ -1,175 +1,268 @@
-# 部署手册（Docker Compose + GitHub Actions + Docker Hub）
+# shipping-system 部署手册（Docker Compose）
 
-代发订单系统（shipping-system）的构建与部署说明。技术栈：
+代发订单系统的生产部署说明。本文基于实际部署验证整理，**从零到可用只需一节命令**。
 
-- **server**：NestJS 12（ESM）+ Prisma + SQLite，监听容器内 `3000`，启动时自动 `prisma db push` 建表
-- **web**：React + Vite 构建静态产物，由 nginx 托管，`/api` 反代到 `server:3000`，容器内 `80`
-- **数据**：全部落在 `./data`（`dev.db` SQLite + `uploads/` 上传文件）
+## 0. 架构与前置条件
+
+### 0.1 架构
+
+| 服务 | 技术栈 | 容器内端口 | 说明 |
+| --- | --- | --- | --- |
+| `server` | NestJS 12 + Prisma + SQLite | `3000` | 启动时自动 `prisma db push` 建表；**只在 compose 内网暴露，不映射宿主机** |
+| `web` | React + Vite 静态产物 + nginx | `80` | `/api` 反代到 `server:3000`；映射到宿主机回环 `127.0.0.1:${WEB_PORT}` |
+
+数据全部落在宿主机 `./data/`：`dev.db`（SQLite）+ `uploads/`（上传文件），容器重启不丢。
+
+```
+外网 → 宿主机 Nginx/Caddy (443) → 127.0.0.1:${WEB_PORT} → web 容器 nginx → server:3000
+```
+
+### 0.2 前置条件
+
+- Linux 服务器，已安装 Docker + `docker compose` 插件
+- 能从 Docker Hub 拉到 `ndldsn/shipping-system-server:latest`、`ndldsn/shipping-system-web:latest`（公开仓库，无需 `docker login`）
+- 对外只开放 80/443；宿主机 `WEB_PORT` 只绑回环，不直接暴露公网
+- **确认 `WEB_PORT` 没被占用**：`ss -tlnp | grep ':8080'`（若有输出，换个端口，如 8181）
 
 ---
 
-## 1. 本地开发（不用 Docker）
+## 1. 快速部署（从零开始）
+
+服务器**只需要 `docker-compose.yml` 和 `.env` 两个文件**，不用 clone 整个仓库（镜像从 Docker Hub 拉）。
+
+```bash
+cd /srv/shipping-system   # 换成你的部署目录
+
+# 1.1 下载 compose 文件
+curl -fsSL -o docker-compose.yml \
+  https://raw.githubusercontent.com/ndldsn/shipping-system/main/docker-compose.yml
+
+# 1.2 写 .env
+SECRET=$(openssl rand -hex 32)
+cat > .env <<EOF
+SERVER_IMAGE=ndldsn/shipping-system-server:latest
+WEB_IMAGE=ndldsn/shipping-system-web:latest
+JWT_SECRET=$SECRET
+WEB_PORT=8080
+EOF
+
+# 1.3 建数据目录
+mkdir -p data/uploads
+
+# 1.4 【关键】修正数据目录属主
+#     容器以非 root 的 app 用户运行，当前镜像 uid/gid 为 999:999。
+#     属主不对会导致 Prisma 报 "unable to open database file: /data/dev.db" 并无限重启。
+docker run --rm ndldsn/shipping-system-server:latest sh -c 'id -u app; id -g app'
+chown -R 999:999 data
+ls -ld data data/uploads
+
+# 1.5 拉镜像并启动
+docker compose pull
+docker compose up -d
+
+# 1.6 【关键】等 server 起来后再重启一次 web
+#     web 若先于 server 就绪启动，nginx 会缓存解析失败的 upstream，持续返回 502。
+docker compose ps                 # 确认 server 状态为 Up
+docker compose restart web
+
+# 1.7 初始化管理员（仅首次）
+docker compose exec server node scripts/seed.mjs
+# 自定义密码：
+# docker compose exec -e SEED_PASSWORD='你的强密码' server node scripts/seed.mjs
+
+# 1.8 验证（必须走 web，不要直连 3000 —— 见第 2.1 节）
+curl -s -X POST http://127.0.0.1:8080/api/auth/login \
+  -H 'Content-Type: application/json' \
+  -d '{"username":"admin","password":"admin123"}'
+# 返回 {"token":"...","user":{...}} 即部署成功
+```
+
+> 上面 `WEB_PORT=8080`，如果你的 8080 被占用，改成 8181 等，并把第 1.8 步的 URL 同步改掉。
+
+成功后：`admin/admin123` 登录，**请立即改密码**（第 1.7 步的自定义密码命令，或登录后修改）。
+
+---
+
+## 2. 关键设计说明
+
+### 2.1 为什么不要直连 `127.0.0.1:3000` 验证
+
+compose 里 `server` 只有 `expose: 3000`，**没有 `ports` 映射到宿主机**，宿主机根本访问不到它。如果服务器上恰好有别的容器占用了宿主机 3000（例如本例中的 `business-manager`），`curl 127.0.0.1:3000` 会打到错误的服务，出现 `Wrong password` 之类的假象。
+
+正确做法：通过 web 容器反代验证，即 `http://127.0.0.1:${WEB_PORT}/api/auth/login`。
+
+### 2.2 为什么 web 只监听回环
+
+`docker-compose.yml` 默认把 web 映射为 `127.0.0.1:${WEB_PORT}:80`，外网无法直接访问，必须由宿主机 Nginx/Caddy 反代（第 3 节）。这样后端和前端都不直接暴露公网，只留 80/443 入口。
+
+若不需要反代、想直接暴露端口，把该行改回 `"${WEB_PORT:-8080}:80"`（不推荐生产环境）。
+
+### 2.3 镜像来源
+
+镜像由 GitHub Actions（`.github/workflows/build-images.yml`）在 push 到 main / 打 `v*` tag 时构建，多架构（amd64 + arm64）推送到 Docker Hub。服务器只拉不构建。
+
+---
+
+## 3. 对外访问：反向代理配置
+
+### 3.1 Nginx（推荐）
+
+```nginx
+server {
+    listen 80;
+    server_name shop.example.com;
+    return 301 https://$host$request_uri;
+}
+
+server {
+    listen 443 ssl http2;
+    server_name shop.example.com;
+    ssl_certificate     /etc/letsencrypt/live/shop.example.com/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/shop.example.com/privkey.pem;
+
+    client_max_body_size 20m;
+
+    location / {
+        proxy_pass http://127.0.0.1:8080;   # = WEB_PORT
+        proxy_http_version 1.1;
+        proxy_set_header Host              $host;
+        proxy_set_header X-Real-IP         $remote_addr;
+        proxy_set_header X-Forwarded-For   $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+    }
+}
+```
+
+前端 API 用相对路径 `/api`，容器内 nginx 已处理 `/api` → `server:3000`，宿主机**不用**单独配 `/api`。
+
+配好 `nginx -t && systemctl reload nginx`，浏览器访问域名即可。
+
+### 3.2 Caddy
+
+```caddyfile
+shop.example.com {
+    reverse_proxy 127.0.0.1:8080
+}
+```
+
+Caddy 自动申请 HTTPS 证书，最省事。
+
+---
+
+## 4. 日常运维
+
+### 4.1 更新到新版本
+
+```bash
+cd /srv/shipping-system
+docker compose pull
+docker compose up -d
+docker compose restart web   # 保险起见，重解析 upstream，避免 502
+docker compose ps
+```
+
+> 固定版本：把 `.env` 里镜像改成 `:1.0.0` 或 `:sha-xxxxxxx`，避免 `latest` 漂移。
+
+### 4.2 备份与恢复
+
+```bash
+# 备份
+tar czf /backup/shipping-$(date +%F).tar.gz /srv/shipping-system/data
+
+# 恢复：停服务 → 覆盖 data → 起服务
+docker compose down
+tar xzf /backup/shipping-YYYY-MM-DD.tar.gz -C /
+# 恢复后重新修正属主
+chown -R 999:999 /srv/shipping-system/data
+docker compose up -d
+docker compose restart web
+```
+
+### 4.3 常用命令
+
+```bash
+docker compose ps                    # 状态
+docker compose logs -f server        # 后端日志
+docker compose logs -f web           # 前端日志
+docker compose restart server        # 重启后端
+docker compose down                  # 停止并移除容器（数据保留）
+docker compose exec server node scripts/seed.mjs   # 建/重置管理员
+```
+
+---
+
+## 5. 排障（含实战踩坑）
+
+### 5.1 启动报 `port is already allocated`
+
+宿主机 `WEB_PORT` 被别的进程/容器占用（常见于 nas 上已有 searxng 等占 8080）。
+
+```bash
+ss -tlnp | grep ':8080'
+docker ps -a | grep 8080
+```
+改 `.env` 的 `WEB_PORT`（如 8181），同步改反代配置，再 `docker compose up -d`。
+
+### 5.2 server 无限重启，日志 `unable to open database file: /data/dev.db`
+
+数据目录属主不对，容器内 `app` 用户（uid/gid 999）无写权限。
+
+```bash
+docker run --rm ndldsn/shipping-system-server:latest sh -c 'id -u app; id -g app'
+chown -R 999:999 data
+docker compose restart server
+docker compose logs --tail=50 server   # 看到 "API listening on http://localhost:3000/api" 即成功
+```
+
+### 5.3 web 返回 502 Bad Gateway
+
+web 容器在 server 尚未就绪时启动，nginx 缓存了解析失败的 upstream。
+
+```bash
+docker compose exec web getent hosts server   # 应返回容器 IP
+docker compose restart web                    # 重解析
+```
+
+### 5.4 登录返回 `Wrong password` 但实际密码没错
+
+多半是 `curl` 打到了宿主机 3000 上的其他服务。server 未映射宿主机端口，请走 web：`http://127.0.0.1:${WEB_PORT}/api/auth/login`。
+
+### 5.5 其他
+
+- **改 JWT_SECRET 后**：旧 token 全部失效，客户端需重新登录。
+- **Prisma 在 alpine 报 openssl/musl 错误**：server 基础镜像已用 `node:22`（Debian），若自建镜像请确保不用 alpine。
+- **数据目录权限**：新增子目录/文件后如再遇写失败，重跑 `chown -R 999:999 data`。
+
+---
+
+## 6. 注意事项
+
+- **SQLite 单实例**：只跑一个 server 副本，**不要** scale 多个实例并发写同一个 `dev.db`。
+- **敏感文件**：`.env`、`*.db`、`data/`、`uploads/` 已被 `.gitignore` / `.dockerignore` 排除，勿 `git add -f`。
+- **`prisma db push`** 只同步 schema，不自动跑数据迁移脚本（`server/scripts/*.mjs` 按需手动执行）。
+- **升级前备份** `data/`。
+
+---
+
+## 附录 A：GitHub Actions 与镜像标签
+
+- 触发：push 到 `main`、打 `v*` tag、手动 `workflow_dispatch`
+- 产出：`ndldsn/shipping-system-server` 和 `ndldsn/shipping-system-web`，双架构
+- 标签：`latest`（main 推送与版本发布时更新）、`sha-<短提交>`、`1.0.0` / `1.0`（打 `v1.0.0` tag 时）
+- CI 需要 secrets：`DOCKERHUB_USERNAME`、`DOCKERHUB_TOKEN`（PAT）
+
+## 附录 B：本地开发（不用 Docker）
 
 ```bash
 # 后端
 cd server
-cp .env.example .env 2>/dev/null || echo 'DATABASE_URL="file:./dev.db"\nJWT_SECRET=*** JWT_SECRET="change-me"\nPORT=3000' > .env
+cp .env.example .env 2>/dev/null || true   # 按需填写 DATABASE_URL/JWT_SECRET/PORT
 pnpm install
-npx prisma db push && node scripts/seed.mjs   # 建表 + 建 admin（admin/admin123）
-pnpm build && node dist/main                  # 或 pnpm start:dev
+npx prisma db push && node scripts/seed.mjs
+pnpm build && node dist/main
 
-# 前端
+# 前端（另开终端）
 cd web
 pnpm install
-pnpm dev                                       # http://localhost:5173
+pnpm dev        # http://localhost:5173，vite 已配 /api -> localhost:3000 代理
 ```
-
----
-
-## 2. 手动 Docker Compose 部署
-
-在能访问源码的机器上（或先 `git clone` / `rsync` 同步代码）：
-
-```bash
-# 配置密钥（项目根 .env，docker compose 自动读取）
-openssl rand -hex 32
-cat > .env <<'EOF'
-JWT_SECRET=***
-WEB_PORT=8080
-EOF
-
-# 构建并启动（server 首启自动 prisma db push 建表）
-docker compose up -d --build
-docker compose logs -f server      # 确认建表与 Nest 启动成功，Ctrl+C 退出
-
-# 首次建 admin 账号（默认 admin/admin123，建议改密码）
-docker compose exec server node scripts/seed.mjs
-# 或自定义：
-docker compose exec -e SEED_USERNAME=admin -e SEED_PASSWORD='***' server node scripts/seed.mjs
-```
-
-访问 `http://<服务器IP>:8080/`（`WEB_PORT`）登录使用。
-
----
-
-## 3. GitHub Actions 自动构建镜像 → Docker Hub
-
-`.github/workflows/build-images.yml` 会在 **push 到 `main`、打 `v*` tag、或手动触发** 时，构建 `server` 与 `web` 两个镜像（`linux/amd64` + `linux/arm64` 双架构）并推送到 Docker Hub。
-
-### 3.1 准备
-- **Docker Hub 账号** + **Personal Access Token**（CI 登录必须用 PAT，不能用账号密码）
-- GitHub 仓库 → Settings → Secrets and variables → Actions，添加两个 secret：
-  - `DOCKERHUB_USERNAME`：你的 Docker Hub 用户名
-  - `DOCKERHUB_TOKEN`：上面生成的 PAT
-
-### 3.2 触发
-```bash
-git remote add origin git@github.com:<you>/shipping-system.git
-git push -u origin main          # 自动触发 CI，产出 ...:latest
-git tag v1.0.0 && git push --tags   # 版本化发布，产出 1.0.0 / 1.0-dev 等 tag
-```
-
-### 3.3 产出的镜像
-- `<DOCKERHUB_USERNAME>/shipping-system-server:latest`（及版本号）
-- `<DOCKERHUB_USERNAME>/shipping-system-web:latest`
-
-在仓库 Actions 页可看每次构建日志；多架构用 buildx + GHA 缓存加速。
-
----
-
-## 4. 服务器部署（拉 CI 镜像）
-
-CI 出镜像后，服务器**不再本地 build**，直接拉取：
-
-```bash
-# 项目根 .env
-SERVER_IMAGE=<你的hub用户名>/shipping-system-server:latest
-WEB_IMAGE=<你的hub用户名>/shipping-system-web:latest
-JWT_SECRET=***
-WEB_PORT=8080
-
-# 首次
-docker compose pull
-docker compose up -d
-docker compose exec server node scripts/seed.mjs   # 仅首次建 admin
-
-# 以后更新（CI 已出最新 latest）
-docker compose pull
-docker compose up -d
-```
-
-> 锁定版本：`.env` 里 `SERVER_IMAGE=...:1.0.0`（对应 `v1.0.0` tag 的镜像），避免 `latest` 漂移。
-
-> 监听范围：`docker-compose.yml` 默认把 web 映射为 `127.0.0.1:${WEB_PORT}:80`，只监听宿主机回环地址，外网需经第 5 节的前置反代访问。若不需要反代、想直接暴露端口，把该行改回 `"${WEB_PORT:-8080}:80"`。
-
----
-
-## 5. HTTPS / 反向代理
-
-当前 `web/nginx.conf` 只 `listen 80`（compose 映射到 `WEB_PORT`）。正式上域名 + 加密，二选一：
-
-### 方案 A：前置反代（推荐，容器零改动）
-在宿主机或云 LB 用 Nginx / Caddy / 云厂商 LB 做 443 + TLS，把流量转到容器的 `WEB_PORT`：
-
-```nginx
-# 宿主机 Nginx 示例
-server {
-  listen 443 ssl http2;
-  server_name shop.example.com;
-  ssl_certificate     /etc/letsencrypt/live/shop.example.com/fullchain.pem;
-  ssl_certificate_key /etc/letsencrypt/live/shop.example.com/privkey.pem;
-  location / {
-    proxy_pass http://127.0.0.1:8080;   # 容器 WEB_PORT
-    proxy_set_header Host $host;
-    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-    proxy_set_header X-Forwarded-Proto https;
-  }
-}
-```
-Caddy 更省心：`shop.example.com { reverse_proxy 127.0.0.1:8080 }`（自动 HTTPS）。
-
-### 方案 B：容器 nginx 直接做 443
-`web/nginx.conf` 加一个 `server` 块：
-```nginx
-server {
-  listen 443 ssl;
-  server_name shop.example.com;
-  ssl_certificate     /etc/nginx/ssl/fullchain.pem;
-  ssl_certificate_key /etc/nginx/ssl/privkey.pem;
-  root /usr/share/nginx/html;
-  index index.html;
-  location /api/ {
-    proxy_pass http://server:3000/api/;
-    proxy_set_header Host $host;
-    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-  }
-  location / { try_files $uri $uri/ /index.html; }
-}
-```
-并在 `docker-compose.yml` 的 `web` 服务挂载证书与端口：
-```yaml
-  web:
-    ports:
-      - "80:80"
-      - "443:443"
-    volumes:
-      - ./certs:/etc/nginx/ssl:ro
-```
-
----
-
-## 6. 备份与排障
-
-- **备份**：数据都在 `./data/`（`dev.db` + `uploads/`），定期 `cp -r data/ /backup/$(date +%F)/`。恢复 = 停服务 → 覆盖回 `data/` → 起服务。
-- **看日志**：`docker compose logs -f`
-- **重启**：`docker compose restart`
-- **只更新前端**：`docker compose pull && docker compose up -d web`
-- **Prisma 在 alpine 报 openssl/musl 错误**：把 `server/Dockerfile` 的 `node:22-alpine` 换成 `node:22`（Debian），重新构建/推送。
-- **端口被占**：改 `.env` 的 `WEB_PORT`。
-- **改 JWT_SECRET 后**：旧 token 全部失效，所有客户端需重新登录。
-
-## 7. 注意事项
-
-- **SQLite 单文件**：只跑单 `server` 实例，**不要**起多个 server 副本并发写同一 `dev.db`。
-- **敏感文件**：`.env`、`*.db`、`data/`、`uploads/` 已被 `.gitignore` / `.dockerignore` 排除，勿手动 `git add -f`。
-- **升级前**：建议先备份 `data/`；`prisma db push` 只同步 schema，不自动跑数据迁移脚本（`server/scripts/*.mjs` 需按需手动执行）。

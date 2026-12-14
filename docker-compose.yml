@@ -1,7 +1,7 @@
 services:
   server:
     # CI 会把镜像推到 Docker Hub；生产用 `docker compose pull` 拉取，本地开发可 `--build`
-    image: ${SERVER_IMAGE:-magicceshi/shipping-system-server:latest}
+    image: ${SERVER_IMAGE:-ndldsn/shipping-system-server:latest}
     build: ./server
     restart: unless-stopped
     environment:
@@ -16,7 +16,7 @@ services:
 
   web:
     # CI 会把镜像推到 Docker Hub；生产用 `docker compose pull` 拉取，本地开发可 `--build`
-    image: ${WEB_IMAGE:-magicceshi/shipping-system-web:latest}
+    image: ${WEB_IMAGE:-ndldsn/shipping-system-web:latest}
     build: ./web
     restart: unless-stopped
     ports:

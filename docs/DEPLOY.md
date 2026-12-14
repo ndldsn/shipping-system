@@ -100,6 +100,8 @@ docker compose up -d
 
 > 锁定版本：`.env` 里 `SERVER_IMAGE=...:1.0.0`（对应 `v1.0.0` tag 的镜像），避免 `latest` 漂移。
 
+> 监听范围：`docker-compose.yml` 默认把 web 映射为 `127.0.0.1:${WEB_PORT}:80`，只监听宿主机回环地址，外网需经第 5 节的前置反代访问。若不需要反代、想直接暴露端口，把该行改回 `"${WEB_PORT:-8080}:80"`。
+
 ---
 
 ## 5. HTTPS / 反向代理

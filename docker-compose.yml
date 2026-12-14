@@ -20,7 +20,8 @@ services:
     build: ./web
     restart: unless-stopped
     ports:
-      - "${WEB_PORT:-8080}:80"
+      # 只绑定宿主机回环地址，外网访问由宿主机 Nginx/Caddy 反代到 127.0.0.1:${WEB_PORT}
+      - "127.0.0.1:${WEB_PORT:-8080}:80"
     depends_on:
       - server
 

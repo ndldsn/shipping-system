@@ -18,6 +18,7 @@ import {
   TrendingUp,
   Database,
   SlidersHorizontal,
+  KeyRound,
 } from 'lucide-react'
 import { type SidebarData } from '../types'
 
@@ -126,6 +127,11 @@ export const sidebarData: SidebarData = {
               title: '账号',
               url: '/settings/account',
               icon: Wrench,
+            },
+            {
+              title: '安全',
+              url: '/settings/security',
+              icon: KeyRound,
             },
             {
               title: '外观',

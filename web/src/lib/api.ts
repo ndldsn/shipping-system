@@ -14,6 +14,20 @@ api.interceptors.request.use((config) => {
   return config
 })
 
+// ---------- 认证 ----------
+
+/** 修改当前登录用户密码，返回新 token（当前设备无需重新登录） */
+export async function changePassword(
+  currentPassword: string,
+  newPassword: string
+) {
+  const { data } = await api.post<{ token: string }>('/auth/change-password', {
+    currentPassword,
+    newPassword,
+  })
+  return data
+}
+
 export interface OrderLogItem {
   id: number
   fromStatus: string | null

@@ -15,7 +15,7 @@ data/
 !.env.example
 
 # 上传文件
-**/uploads/
+server/uploads/
 
 # 日志 / 缓存 / 系统
 *.log

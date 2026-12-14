@@ -1,4 +1,2 @@
-onlyBuiltDependencies:
-  - esbuild
-  - '@tailwindcss/oxide'
-  - lightningcss
+allowBuilds:
+  esbuild: true

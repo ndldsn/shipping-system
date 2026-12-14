@@ -1,0 +1,762 @@
+import {
+  BadRequestException,
+  Injectable,
+  NotFoundException,
+} from '@nestjs/common';
+import { Prisma } from '@prisma/client';
+import { PrismaService } from '../prisma/prisma.service.js';
+import {
+  ORDER_STATUS_LABEL,
+  OrderStatus,
+  canTransition,
+} from '../shared/order-state/order-status.js';
+import { NumberingService } from '../shared/numbering/numbering.service.js';
+import { CreateOrderDto } from './dto/create-order.dto.js';
+import { ListOrdersDto } from './dto/list-orders.dto.js';
+import { OrderStatsDto } from './dto/order-stats.dto.js';
+import { UpdateOrderDto } from './dto/update-order.dto.js';
+
+@Injectable()
+export class OrdersService {
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly numbering: NumberingService,
+  ) {}
+
+  /** 代购报价 = Σ(代发价 × 数量) + 邮费；多款按明细累加 */
+  private calcQuote(
+    items: { dropshipPrice: number; quantity: number }[],
+    freight: number,
+  ) {
+    const goods = items.reduce(
+      (sum, i) => sum + i.dropshipPrice * i.quantity,
+      0,
+    );
+    return Number((goods + freight).toFixed(2));
+  }
+
+  /** S0 建单：一张订单含 N 条款式，主表保留首款作兼容快照，明细表存全部 */
+  async create(dto: CreateOrderDto, operator?: string) {
+    const freight = dto.freight ?? 0;
+    // 未传 items 时按旧版单款式构造，保持向后兼容
+    const items = dto.items?.length
+      ? dto.items
+      : [
+          {
+            productId: dto.productId,
+            productName: dto.productName,
+            color: dto.color,
+            size: dto.size,
+            quantity: dto.quantity,
+            dropshipPrice: dto.dropshipPrice,
+          },
+        ];
+    const first = items[0];
+    const quoteAmount = this.calcQuote(items, freight);
+
+    const order = await this.prisma.$transaction(
+      async (tx) => {
+        const orderNo = await this.numbering.nextOrderNo(new Date(), tx);
+
+        // 每款查成本价做快照（报单环节已取消，成本直接落在明细上供报表毛利用）
+        // 优先按 productId 定位；手打款名时按款名兜底匹配商品档案
+        const enriched = await Promise.all(
+          items.map(async (item) => {
+            let product = item.productId
+              ? await tx.product.findUnique({
+                  where: { id: item.productId },
+                })
+              : null;
+            if (!product && item.productName) {
+              product = await tx.product.findUnique({
+                where: { name: item.productName },
+              });
+            }
+            return { item, product };
+          }),
+        );
+
+        const order = await tx.salesOrder.create({
+          data: {
+            orderNo,
+            // 建单即备货：不再设「待确认」中间态，省去一次确认点击，可直接进发货工作台
+            status: OrderStatus.STALL_PREPARING,
+            // 主表兼容快照 = 首款
+            productId: first.productId,
+            productName: first.productName,
+            color: first.color,
+            size: first.size,
+            quantity: first.quantity,
+            dropshipPrice: first.dropshipPrice,
+            customerId: dto.customerId,
+            freight,
+            quoteAmount,
+            wechatName: dto.wechatName,
+            wechatNote: dto.wechatNote,
+            receiverName: dto.receiverName,
+            receiverPhone: dto.receiverPhone,
+            province: dto.province,
+            city: dto.city,
+            district: dto.district,
+            address: dto.address,
+            customerRemark: dto.customerRemark,
+            buyerNote: dto.buyerNote,
+            confirmScreenshot: dto.confirmScreenshot,
+            logs: {
+              create: {
+                toStatus: OrderStatus.STALL_PREPARING,
+                action: 'CREATE',
+                operator,
+              },
+            },
+            items: {
+              create: enriched.map(({ item, product }, idx) => ({
+                productId: item.productId,
+                productName: item.productName,
+                color: item.color,
+                size: item.size,
+                quantity: item.quantity,
+                dropshipPrice: item.dropshipPrice,
+                costPrice: product?.costPrice ?? 0,
+                sortOrder: idx,
+              })),
+            },
+          },
+          include: {
+            items: true,
+          },
+        });
+        return order;
+      },
+      { timeout: 20000 },
+    );
+    // 收件人同步放到事务外，避免与事务内 SQLite 写锁冲突
+    await this.syncCustomerFromOrder(dto);
+    return this.decorate(order);
+  }
+
+  /** 建单后把收件人同步进客户表：已有则更新地址，没有则新建，避免重复 */
+  private async syncCustomerFromOrder(dto: CreateOrderDto) {
+    const {
+      customerId,
+      receiverName,
+      receiverPhone,
+      wechatName,
+      province,
+      city,
+      district,
+      address,
+    } = dto;
+    if (!receiverName) return;
+
+    const payload = {
+      name: receiverName,
+      phone: receiverPhone || null,
+      wechat: wechatName || null,
+      province: province || null,
+      city: city || null,
+      district: district || null,
+      address: address || null,
+    };
+
+    // 1) 显式指定了客户 → 更新该客户
+    if (customerId) {
+      await this.prisma.customer.update({
+        where: { id: customerId },
+        data: {
+          ...payload,
+          // 手机号/微信只在有值时覆盖，避免清空
+          ...(receiverPhone ? { phone: receiverPhone } : {}),
+          ...(wechatName ? { wechat: wechatName } : {}),
+        },
+      });
+      return;
+    }
+
+    // 2) 按手机 / 微信 / 姓名+手机 查重
+    const or: Prisma.CustomerWhereInput[] = [];
+    if (receiverPhone) or.push({ phone: receiverPhone });
+    if (wechatName) or.push({ wechat: wechatName });
+    if (receiverPhone && receiverName)
+      or.push({ name: receiverName, phone: receiverPhone });
+    if (or.length) {
+      const existing = await this.prisma.customer.findFirst({
+        where: { OR: or, status: { not: 'deleted' } },
+        orderBy: { id: 'asc' },
+      });
+      if (existing) {
+        await this.prisma.customer.update({
+          where: { id: existing.id },
+          data: {
+            // 地址/收件人以最新订单为准
+            name: receiverName,
+            province: province || existing.province,
+            city: city || existing.city,
+            district: district || existing.district,
+            address: address || existing.address,
+            ...(receiverPhone ? { phone: receiverPhone } : {}),
+            ...(wechatName ? { wechat: wechatName } : {}),
+          },
+        });
+        return;
+      }
+    }
+
+    // 3) 无重复 → 新建客户
+    await this.prisma.customer.create({
+      data: {
+        ...payload,
+        status: 'active',
+        remark: '建单自动同步',
+      },
+    });
+  }
+
+  async list(query: ListOrdersDto) {
+    const page = query.page && query.page > 0 ? query.page : 1;
+    const pageSize = query.pageSize && query.pageSize > 0 ? query.pageSize : 20;
+    const where: Prisma.SalesOrderWhereInput = {};
+    if (query.status) where.status = query.status;
+    if (query.color) where.color = { contains: query.color };
+    if (query.size) where.size = { contains: query.size };
+    if (query.dateFrom || query.dateTo) {
+      where.createdAt = {
+        ...(query.dateFrom
+          ? { gte: new Date(`${query.dateFrom}T00:00:00`) }
+          : {}),
+        ...(query.dateTo
+          ? { lte: new Date(`${query.dateTo}T23:59:59.999`) }
+          : {}),
+      };
+    }
+    if (query.stall) {
+      // 档口改为按明细所属款式档案的档口过滤（报单环节已取消）
+      where.items = {
+        some: { product: { stall: { name: { contains: query.stall } } } },
+      };
+    }
+    if (query.express) {
+      where.logisticsLegs = {
+        some: {
+          legType: 'outbound',
+          expressCompany: { contains: query.express },
+        },
+      };
+    }
+    if (query.q) {
+      where.OR = [
+        { orderNo: { contains: query.q } },
+        { wechatName: { contains: query.q } },
+        { receiverName: { contains: query.q } },
+        { receiverPhone: { contains: query.q } },
+        { productName: { contains: query.q } },
+      ];
+    }
+    const [total, rows] = await this.prisma.$transaction([
+      this.prisma.salesOrder.count({ where }),
+      this.prisma.salesOrder.findMany({
+        where,
+        orderBy: { createdAt: 'desc' },
+        skip: (page - 1) * pageSize,
+        take: pageSize,
+        include: { items: { orderBy: { sortOrder: 'asc' } } },
+      }),
+    ]);
+    return {
+      total,
+      page,
+      pageSize,
+      items: rows.map((row) => this.decorate(row)),
+    };
+  }
+
+  /**
+   * 订单统计：区间内订单数 / 件数 / 金额，可切换按天、按款、按客户、按档口分组。
+   * 成本取明细的成本快照（下单时从款式档案带出），毛利 = 金额 − 成本 − 运费 − 退款。
+   */
+  async stats(query: OrderStatsDto) {
+    const now = new Date();
+    const toDate = query.dateTo
+      ? new Date(`${query.dateTo}T23:59:59.999`)
+      : new Date(
+          now.getFullYear(),
+          now.getMonth(),
+          now.getDate(),
+          23,
+          59,
+          59,
+          999,
+        );
+    const fromDate = query.dateFrom
+      ? new Date(`${query.dateFrom}T00:00:00`)
+      : undefined;
+    const groupBy = query.groupBy ?? 'day';
+    const range = {
+      createdAt: { ...(fromDate ? { gte: fromDate } : {}), lte: toDate },
+    };
+
+    const [rows, cancelled, refunds] = await Promise.all([
+      this.prisma.salesOrder.findMany({
+        where: { ...range, status: { not: OrderStatus.CANCELLED } },
+        select: {
+          id: true,
+          orderNo: true,
+          status: true,
+          quoteAmount: true,
+          freight: true,
+          quantity: true,
+          createdAt: true,
+          customerId: true,
+          customer: { select: { name: true } },
+          receiverName: true,
+          province: true,
+          city: true,
+          district: true,
+          refundAmount: true,
+          items: {
+            select: {
+              productName: true,
+              color: true,
+              size: true,
+              quantity: true,
+              dropshipPrice: true,
+              costPrice: true,
+              shippedQty: true,
+              product: { select: { stall: { select: { name: true } } } },
+            },
+          },
+        },
+        orderBy: { createdAt: 'asc' },
+      }),
+      this.prisma.salesOrder.count({
+        where: { ...range, status: OrderStatus.CANCELLED },
+      }),
+      this.prisma.salesOrder.aggregate({
+        where: { refundedAt: { ...(fromDate ? { gte: fromDate } : {}), lte: toDate } },
+        _sum: { refundAmount: true },
+      }),
+    ]);
+
+    const dayKey = (d: Date) =>
+      `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(
+        d.getDate(),
+      ).padStart(2, '0')}`;
+
+    type Bucket = {
+      key: string;
+      label: string;
+      orderIds: Set<number>;
+      quantity: number;
+      amount: number;
+      cost: number;
+    };
+    const newBucket = (key: string, label: string): Bucket => ({
+      key,
+      label,
+      orderIds: new Set<number>(),
+      quantity: 0,
+      amount: 0,
+      cost: 0,
+    });
+
+    const groups = new Map<string, Bucket>();
+    const statusMap = new Map<string, Bucket>();
+    const dailyMap = new Map<string, Bucket>();
+
+    let quantityTotal = 0;
+    let amountTotal = 0;
+    let costTotal = 0;
+    let freightTotal = 0;
+
+    const bump = (
+      map: Map<string, Bucket>,
+      key: string,
+      label: string,
+      orderId: number,
+      qty: number,
+      amount: number,
+      cost: number,
+    ) => {
+      const cur = map.get(key) ?? newBucket(key, label);
+      cur.orderIds.add(orderId);
+      cur.quantity += qty;
+      cur.amount += amount;
+      cur.cost += cost;
+      map.set(key, cur);
+    };
+
+    for (const o of rows) {
+      const qty = o.items.length
+        ? o.items.reduce((s, i) => s + i.quantity, 0)
+        : o.quantity;
+      const cost = o.items.reduce((s, i) => s + i.costPrice * i.quantity, 0);
+      quantityTotal += qty;
+      amountTotal += o.quoteAmount;
+      costTotal += cost;
+      freightTotal += o.freight;
+
+      bump(
+        statusMap,
+        o.status,
+        ORDER_STATUS_LABEL[o.status as OrderStatus] ?? o.status,
+        o.id,
+        qty,
+        o.quoteAmount,
+        cost,
+      );
+      bump(
+        dailyMap,
+        dayKey(o.createdAt),
+        dayKey(o.createdAt),
+        o.id,
+        qty,
+        o.quoteAmount,
+        cost,
+      );
+
+      if (groupBy === 'day') {
+        bump(
+          groups,
+          dayKey(o.createdAt),
+          dayKey(o.createdAt),
+          o.id,
+          qty,
+          o.quoteAmount,
+          cost,
+        );
+      } else if (groupBy === 'customer') {
+        const label = o.customer?.name ?? '散客 / 未建档';
+        bump(
+          groups,
+          `c-${o.customerId ?? 0}`,
+          label,
+          o.id,
+          qty,
+          o.quoteAmount,
+          cost,
+        );
+      } else {
+        // 按款 / 按档口：一款一行，同一订单可能落到多个分组
+        for (const it of o.items) {
+          const label =
+            groupBy === 'product'
+              ? it.productName
+              : (it.product?.stall?.name ?? '未关联档口');
+          bump(
+            groups,
+            label,
+            label,
+            o.id,
+            it.quantity,
+            Number((it.dropshipPrice * it.quantity).toFixed(2)),
+            Number((it.costPrice * it.quantity).toFixed(2)),
+          );
+        }
+      }
+    }
+
+    const serialize = (b: Bucket) => ({
+      key: b.key,
+      label: b.label,
+      orders: b.orderIds.size,
+      quantity: b.quantity,
+      amount: Number(b.amount.toFixed(2)),
+      cost: Number(b.cost.toFixed(2)),
+      profit: Number((b.amount - b.cost).toFixed(2)),
+    });
+
+    // 收款环节已下线：实收口径 = 订单金额
+    const received = amountTotal;
+    const refund = refunds._sum.refundAmount ?? 0;
+
+    // 逐单明细（最新在前）：统计页展开看每单的款/色/码/数量/金额
+
+    const orderLines = rows
+      .map((o) => {
+        const qty = o.items.length
+          ? o.items.reduce((s, i) => s + i.quantity, 0)
+          : o.quantity;
+        const cost = o.items.reduce((s, i) => s + i.costPrice * i.quantity, 0);
+        return {
+          id: o.id,
+          orderNo: o.orderNo,
+          status: o.status,
+          statusLabel:
+            ORDER_STATUS_LABEL[o.status as OrderStatus] ?? o.status,
+          createdAt: o.createdAt,
+          customerId: o.customerId ?? null,
+          customerName: o.customer?.name ?? '散客 / 未建档',
+          receiverName: o.receiverName,
+          region: [o.province, o.city, o.district].filter(Boolean).join(''),
+          quantity: qty,
+          amount: Number(o.quoteAmount.toFixed(2)),
+          cost: Number(cost.toFixed(2)),
+          freight: Number(o.freight.toFixed(2)),
+          received: Number(o.quoteAmount.toFixed(2)),
+          refund: Number((o.refundAmount ?? 0).toFixed(2)),
+          items: o.items.map((i) => ({
+            productName: i.productName,
+            color: i.color,
+            size: i.size,
+            quantity: i.quantity,
+            dropshipPrice: i.dropshipPrice,
+            costPrice: i.costPrice,
+            shippedQty: i.shippedQty ?? 0,
+            stallName: i.product?.stall?.name ?? null,
+          })),
+        };
+      })
+      .sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime());
+
+    return {
+      range: {
+        from: fromDate ? dayKey(fromDate) : dayKey(rows[0]?.createdAt ?? toDate),
+        to: dayKey(toDate),
+      },
+      groupBy,
+      totals: {
+        orders: rows.length,
+        cancelled,
+        quantity: quantityTotal,
+        amount: Number(amountTotal.toFixed(2)),
+        cost: Number(costTotal.toFixed(2)),
+        freight: Number(freightTotal.toFixed(2)),
+        received: Number(received.toFixed(2)),
+        refund: Number(refund.toFixed(2)),
+        paymentCount: rows.length,
+        profit: Number(
+          (amountTotal - costTotal - freightTotal - refund).toFixed(2),
+        ),
+        avgAmount: rows.length
+          ? Number((amountTotal / rows.length).toFixed(2))
+          : 0,
+      },
+      byStatus: [...statusMap.values()]
+        .map(serialize)
+        .sort((a, b) => b.orders - a.orders),
+      groups: [...groups.values()]
+        .map(serialize)
+        .sort((a, b) => b.amount - a.amount),
+      daily: [...dailyMap.values()]
+        .map(serialize)
+        .sort((a, b) => a.key.localeCompare(b.key)),
+      orders: orderLines,
+    };
+  }
+
+  async detail(id: number) {
+    const order = await this.prisma.salesOrder.findUnique({
+      where: { id },
+      include: {
+        payments: { orderBy: { createdAt: 'desc' } },
+        items: { orderBy: { sortOrder: 'asc' } },
+        logs: { orderBy: { createdAt: 'asc' } },
+        logisticsLegs: { orderBy: { createdAt: 'desc' } },
+        receivingQcs: {
+          orderBy: { createdAt: 'desc' },
+          include: {
+            item: { select: { productName: true, color: true, size: true } },
+          },
+        },
+      },
+    });
+    if (!order) throw new NotFoundException('订单不存在');
+    return this.decorate(order);
+  }
+
+  async update(id: number, dto: UpdateOrderDto, operator?: string) {
+    const order = await this.mustGet(id);
+    const status = order.status as OrderStatus;
+    const editableStatuses: OrderStatus[] = [
+      OrderStatus.PENDING_CONFIRM,
+      OrderStatus.PENDING_PAYMENT,
+      OrderStatus.PENDING_REPORT,
+      OrderStatus.STALL_PREPARING,
+      OrderStatus.ARRIVED,
+      OrderStatus.QC_PASSED,
+    ];
+    if (!editableStatuses.includes(status)) {
+      throw new BadRequestException(
+        '当前状态不可编辑（已发货/已签收/已取消等）',
+      );
+    }
+    // 建单即进入「档口备货中」，因此备货中与历史「待确认」同属可改明细的阶段
+    const isDraft =
+      status === OrderStatus.PENDING_CONFIRM ||
+      status === OrderStatus.STALL_PREPARING;
+    /** 发货前只允许改收件与备注，款色码价涉及成本，仅建单/备货阶段可改 */
+    const limitedFields = [
+      'wechatName',
+      'wechatNote',
+      'receiverName',
+      'receiverPhone',
+      'province',
+      'city',
+      'district',
+      'address',
+      'customerRemark',
+      'buyerNote',
+      'confirmScreenshot',
+    ] as const;
+    const fullFields = [
+      'productId',
+      'customerId',
+      'productName',
+      'color',
+      'size',
+      'quantity',
+      'dropshipPrice',
+      'freight',
+      ...limitedFields,
+    ] as const;
+    const data: Prisma.SalesOrderUpdateInput = {};
+    for (const key of isDraft ? fullFields : limitedFields) {
+      if (key === 'productId' || key === 'customerId') continue;
+      if (dto[key] !== undefined) data[key] = dto[key] as never;
+    }
+    if (isDraft) {
+      if (dto.productId !== undefined) {
+        data.product = dto.productId
+          ? { connect: { id: dto.productId } }
+          : { disconnect: true };
+      }
+      if (dto.customerId !== undefined) {
+        data.customer = dto.customerId
+          ? { connect: { id: dto.customerId } }
+          : { disconnect: true };
+      }
+    }
+    const skuFields = [
+      'productId',
+      'customerId',
+      'productName',
+      'color',
+      'size',
+      'quantity',
+      'dropshipPrice',
+      'freight',
+    ] as const;
+    if (!isDraft && skuFields.some((key) => dto[key] !== undefined)) {
+      throw new BadRequestException(
+        '款名/色码/数量/代发价/邮费仅「待确认」状态可改（备货开始后改动请作废重建）',
+      );
+    }
+    if (
+      dto.dropshipPrice !== undefined ||
+      dto.quantity !== undefined ||
+      dto.freight !== undefined
+    ) {
+      const dropshipPrice = dto.dropshipPrice ?? order.dropshipPrice;
+      const quantity = dto.quantity ?? order.quantity;
+      const freight = dto.freight ?? order.freight;
+      data.quoteAmount = this.calcQuote([{ dropshipPrice, quantity }], freight);
+    }
+    const updated = await this.prisma.salesOrder.update({
+      where: { id },
+      data: {
+        ...data,
+        logs: {
+          create: {
+            toStatus: order.status,
+            action: 'UPDATE',
+            operator: operator ?? null,
+          },
+        },
+      },
+    });
+    return this.decorate(updated);
+  }
+
+  /** S1 确认：待确认 → 档口备货中（收款环节已下线，确认即备货） */
+  async confirm(id: number, operator?: string) {
+    return this.transition(
+      id,
+      OrderStatus.STALL_PREPARING,
+      'CONFIRM',
+      operator,
+    );
+  }
+
+  async cancel(id: number, operator?: string, note?: string) {
+    return this.transition(id, OrderStatus.CANCELLED, 'CANCEL', operator, note);
+  }
+
+  /**
+   * 删除订单：货物「对客交寄」前均可删（待确认/待收款/档口备货中/已到货/质检/缺货/已取消）。
+   * 已发货、已签收、物流异常、售后的订单货物已交客户或进入售后，留证追溯，不可删。
+   * 删除时级联清理该单全部关联记录（明细/质检/回访/售后/收款/物流/日志），避免残留孤儿数据。
+   */
+  async remove(id: number, operator?: string) {
+    const order = await this.mustGet(id);
+    const status = order.status as OrderStatus;
+    const NOT_DELETABLE: OrderStatus[] = [
+      OrderStatus.SHIPPED,
+      OrderStatus.RECEIVED,
+      OrderStatus.LOGISTICS_EXCEPTION,
+      OrderStatus.AFTER_SALE,
+    ];
+    if (NOT_DELETABLE.includes(status)) {
+      throw new BadRequestException(
+        '已发货 / 已签收 / 物流异常 / 售后的订单不可删除（货物已交客户，留证可追溯）',
+      );
+    }
+    // 双重保险：已有未作废的对客（outbound）运单则拒删
+    const liveOutbound = await this.prisma.logisticsLeg.count({
+      where: { orderId: id, legType: 'outbound', status: { not: 'CANCELLED' } },
+    });
+    if (liveOutbound > 0) {
+      throw new BadRequestException('该订单已有对客发货运单，不可删除');
+    }
+    await this.prisma.$transaction([
+      this.prisma.revisit.deleteMany({ where: { orderId: id } }),
+      this.prisma.aftersale.deleteMany({ where: { orderId: id } }),
+      this.prisma.payment.deleteMany({ where: { orderId: id } }),
+      this.prisma.logisticsLeg.deleteMany({ where: { orderId: id } }),
+      this.prisma.receivingQc.deleteMany({ where: { orderId: id } }),
+      this.prisma.orderLog.deleteMany({ where: { orderId: id } }),
+      this.prisma.salesOrderItem.deleteMany({ where: { orderId: id } }),
+      this.prisma.salesOrder.delete({ where: { id } }),
+    ]);
+    return { id, deleted: true, operator };
+  }
+
+  private async transition(
+    id: number,
+    to: OrderStatus,
+    action: string,
+    operator?: string,
+    note?: string,
+  ) {
+    const order = await this.mustGet(id);
+    const from = order.status as OrderStatus;
+    if (!canTransition(from, to)) {
+      throw new BadRequestException(
+        `不允许从「${ORDER_STATUS_LABEL[from]}」流转到「${ORDER_STATUS_LABEL[to]}」`,
+      );
+    }
+    const updated = await this.prisma.salesOrder.update({
+      where: { id },
+      data: {
+        status: to,
+        logs: {
+          create: { fromStatus: from, toStatus: to, action, operator, note },
+        },
+      },
+    });
+    return this.detail(updated.id);
+  }
+
+  private async mustGet(id: number) {
+    const order = await this.prisma.salesOrder.findUnique({ where: { id } });
+    if (!order) throw new NotFoundException('订单不存在');
+    return order;
+  }
+
+  private decorate<T extends { status: string }>(order: T) {
+    return {
+      ...order,
+      statusLabel:
+        ORDER_STATUS_LABEL[order.status as OrderStatus] ?? order.status,
+    };
+  }
+}

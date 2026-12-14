@@ -1,0 +1,61 @@
+import { Outlet } from '@tanstack/react-router'
+import { PanelLeftIcon } from 'lucide-react'
+import { getCookie } from '@/lib/cookies'
+import { cn } from '@/lib/utils'
+import { LayoutProvider } from '@/context/layout-provider'
+import { SearchProvider } from '@/context/search-provider'
+import { Button } from '@/components/ui/button'
+import { SidebarInset, SidebarProvider, useSidebar } from '@/components/ui/sidebar'
+import { AppSidebar } from '@/components/layout/app-sidebar'
+import { SkipToMain } from '@/components/skip-to-main'
+
+/** 移动端专属：右下角浮动菜单按钮，任意页面都能唤出侧边栏抽屉（不依赖各页是否套 <Header>） */
+function MobileSidebarToggle() {
+  const { toggleSidebar } = useSidebar()
+  return (
+    <Button
+      variant='outline'
+      size='icon'
+      onClick={toggleSidebar}
+      aria-label='打开菜单'
+      className='fixed bottom-4 right-4 z-50 md:hidden'
+    >
+      <PanelLeftIcon className='size-5' />
+    </Button>
+  )
+}
+
+type AuthenticatedLayoutProps = {
+  children?: React.ReactNode
+}
+
+export function AuthenticatedLayout({ children }: AuthenticatedLayoutProps) {
+  const defaultOpen = getCookie('sidebar_state') !== 'false'
+  return (
+    <SearchProvider>
+      <LayoutProvider>
+        <SidebarProvider defaultOpen={defaultOpen}>
+          <SkipToMain />
+          <AppSidebar />
+          <SidebarInset
+            className={cn(
+              // Set content container, so we can use container queries
+              '@container/content',
+
+              // If layout is fixed, set the height
+              // to 100svh to prevent overflow
+              'has-data-[layout=fixed]:h-svh',
+
+              // If layout is fixed and sidebar is inset,
+              // set the height to 100svh - spacing (total margins) to prevent overflow
+              'peer-data-[variant=inset]:has-data-[layout=fixed]:h-[calc(100svh-(var(--spacing)*4))]'
+            )}
+          >
+            {children ?? <Outlet />}
+            <MobileSidebarToggle />
+          </SidebarInset>
+        </SidebarProvider>
+      </LayoutProvider>
+    </SearchProvider>
+  )
+}

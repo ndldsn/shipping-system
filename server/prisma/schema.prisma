@@ -1,0 +1,347 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "sqlite"
+  url      = env("DATABASE_URL")
+}
+
+model User {
+  id           Int      @id @default(autoincrement())
+  username     String   @unique
+  passwordHash String
+  name         String
+  role         String   @default("admin")
+  status       String   @default("active")
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+}
+
+/// 商品款式（唯一名称建档，无款号）
+model Product {
+  id            Int      @id @default(autoincrement())
+  /// 唯一款名（原款号取消）
+  name          String   @unique
+  /// 货源地（自定义分类，下拉可自定义）
+  sourcePlace   String?
+  /// 分类：衣服/裤子 等
+  category      String?
+  /// 材质：山羊绒 等（支持中英文缩写搜索）
+  material      String?
+  /// 搜索别名（逗号分隔，如 ssr,cashmere）
+  searchKeys    String?
+  costPrice     Float    @default(0)
+  /// 代发价（原售价）
+  dropshipPrice Float    @default(0)
+  images        String?
+  /// 可选颜色，逗号分隔，如「黑,白,灰」
+  colorList     String?
+  /// 可选尺码，逗号分隔，如「S,M,L,XL」
+  sizeList      String?
+  stallId       Int?
+  stall         Stall?   @relation(fields: [stallId], references: [id])
+  status        String   @default("active") // active 在售 / preorder 预订 / stopped 停售
+  remark        String?
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+
+  orders     SalesOrder[]
+  orderItems SalesOrderItem[]
+}
+
+/// 客户档案 + 地址簿
+model Customer {
+  id        Int      @id @default(autoincrement())
+  name      String
+  wechat    String?
+  phone     String?
+  /// 默认地址（四段式，二次下单带出后仍需确认）
+  province  String?
+  city      String?
+  district  String?
+  address   String?
+  remark    String?
+  status    String   @default("active")
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  orders SalesOrder[]
+}
+
+model SalesOrder {
+  id      Int    @id @default(autoincrement())
+  orderNo String @unique
+  status  String @default("PENDING_CONFIRM")
+
+  customerId Int?
+  customer   Customer? @relation(fields: [customerId], references: [id])
+  wechatName String?
+  wechatNote String?
+
+  productId     Int?
+  product       Product? @relation(fields: [productId], references: [id])
+  /// 款名（商品唯一标识）
+  productName   String
+  color         String
+  size          String
+  quantity      Int      @default(1)
+  /// 代发价（从商品款式自动拉取）
+  dropshipPrice Float
+  /// 可自定义邮费
+  freight       Float    @default(0)
+  /// 代购报价 = 代发价 × 数量 + 邮费
+  quoteAmount   Float    @default(0)
+
+  receiverName  String
+  receiverPhone String
+  province      String
+  city          String
+  district      String
+  address       String
+
+  customerRemark    String?
+  buyerNote         String?
+  confirmScreenshot String?
+  orderedAt         DateTime @default(now())
+
+  /// 缺货：缺货前的状态（等货后恢复用）
+  shortageFrom   String?
+  shortageReason String?
+  shortageAt     DateTime?
+  /// 退款结案：FULL 全额（订单→已退款）/ PARTIAL 部分（保留原状态并打标）
+  refundType     String?
+  refundAmount   Float?
+  refundedAt     DateTime?
+
+  payments      Payment[]
+  logs          OrderLog[]
+  items         SalesOrderItem[]
+  logisticsLegs LogisticsLeg[]
+  receivingQcs  ReceivingQc[]
+  revisits      Revisit[]
+  aftersales    Aftersale[]
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+}
+
+/// 订单款式明细：一张订单可含多款（一客户一单）
+model SalesOrderItem {
+  id            Int           @id @default(autoincrement())
+  orderId       Int
+  order         SalesOrder    @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  productId     Int?
+  product       Product?      @relation(fields: [productId], references: [id])
+  /// 款名（商品唯一标识）
+  productName   String
+  color         String
+  size          String
+  quantity      Int           @default(1)
+  /// 已发货件数（部分发货时逐款累加；= quantity 表示该款已发完）
+  shippedQty    Int           @default(0)
+  /// 下单时的代发价快照
+  dropshipPrice Float
+  /// 下单时的成本价快照（取款式档案 costPrice，报表毛利用）
+  costPrice     Float         @default(0)
+  sortOrder     Int           @default(0)
+  /// 该款确认到货时间（逐款到货；null = 还没到货，不能质检/发货）
+  arrivedAt     DateTime?
+  /// 该款标记缺货（档口无货/没到）
+  shortageAt    DateTime?
+  /// 该款缺货退款结清：不再到货/质检/发货
+  refundedAt    DateTime?
+  refundAmount  Float?
+  createdAt     DateTime      @default(now())
+  /// 该款式到货质检记录（一款一条）
+  receivingQcs  ReceivingQc[]
+}
+
+model Payment {
+  id         Int         @id @default(autoincrement())
+  orderId    Int?
+  order      SalesOrder? @relation(fields: [orderId], references: [id])
+  amount     Float
+  payMethod  String      @default("wechat")
+  paidAt     DateTime    @default(now())
+  payerName  String?
+  screenshot String?
+  diffFlag   String      @default("none")
+  diffNote   String?
+  createdAt  DateTime    @default(now())
+}
+
+model OrderLog {
+  id         Int        @id @default(autoincrement())
+  orderId    Int
+  order      SalesOrder @relation(fields: [orderId], references: [id])
+  fromStatus String?
+  toStatus   String
+  action     String
+  operator   String?
+  note       String?
+  createdAt  DateTime   @default(now())
+}
+
+model Stall {
+  id        Int      @id @default(autoincrement())
+  name      String
+  contact   String?
+  phone     String?
+  wechat    String?
+  address   String?
+  remark    String?
+  status    String   @default("active")
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  products Product[]
+}
+
+model LogisticsLeg {
+  id               Int        @id @default(autoincrement())
+  legType          String
+  orderId          Int
+  order            SalesOrder @relation(fields: [orderId], references: [id])
+  expressCompany   String?
+  trackingNo       String?
+  shippedAt        DateTime?
+  receivedAt       DateTime?
+  status           String     @default("SHIPPED")
+  labelPhoto       String?
+  notified         Boolean    @default(false)
+  receiverSnapshot String?
+  checklist        String?
+  note             String?
+  createdAt        DateTime   @default(now())
+  updatedAt        DateTime   @updatedAt
+}
+
+model ReceivingQc {
+  id             Int             @id @default(autoincrement())
+  orderId        Int
+  order          SalesOrder      @relation(fields: [orderId], references: [id])
+  /// 对应订单明细行：一款一条；为空表示老单整单质检
+  itemId         Int?
+  item           SalesOrderItem? @relation(fields: [itemId], references: [id], onDelete: Cascade)
+  actualColor    String?
+  actualSize     String?
+  actualQuantity Int?
+  result         String
+  /**
+   * 检查单留证（JSON：productMatch/colorMatch/sizeMatch/qtyMatch/appearanceOk）
+   */
+  checklist      String?
+  photos         String?
+  handler        String?
+  handlerNote    String?
+  checkedAt      DateTime        @default(now())
+  checker        String?
+  createdAt      DateTime        @default(now())
+  updatedAt      DateTime        @updatedAt
+}
+
+/// S6 签收回访
+model Revisit {
+  id          Int        @id @default(autoincrement())
+  orderId     Int
+  order       SalesOrder @relation(fields: [orderId], references: [id])
+  result      String
+  note        String?
+  contactedAt DateTime   @default(now())
+  operator    String?
+  createdAt   DateTime   @default(now())
+}
+
+/// 基础数据：分类 / 颜色 / 尺码 / 快递 / 货源地 / 材质
+model Category {
+  id        Int      @id @default(autoincrement())
+  name      String   @unique
+  sort      Int      @default(0)
+  status    String   @default("active")
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+}
+
+model Color {
+  id        Int      @id @default(autoincrement())
+  name      String
+  code      String?
+  hex       String?
+  sort      Int      @default(0)
+  status    String   @default("active")
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+}
+
+model Size {
+  id        Int      @id @default(autoincrement())
+  name      String
+  sort      Int      @default(0)
+  status    String   @default("active")
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+}
+
+model ExpressCompany {
+  id        Int      @id @default(autoincrement())
+  name      String
+  code      String?
+  sort      Int      @default(0)
+  status    String   @default("active")
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+}
+
+/// 货源地（自定义分类）
+model SourcePlace {
+  id        Int      @id @default(autoincrement())
+  name      String   @unique
+  sort      Int      @default(0)
+  status    String   @default("active")
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+}
+
+/// 材质（支持中英文缩写检索）
+model Material {
+  id        Int      @id @default(autoincrement())
+  name      String
+  /// 英文/缩写别名，如 ssr、cashmere
+  alias     String?
+  sort      Int      @default(0)
+  status    String   @default("active")
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+}
+
+model Aftersale {
+  id                Int        @id @default(autoincrement())
+  aftersaleNo       String     @unique
+  orderId           Int
+  order             SalesOrder @relation(fields: [orderId], references: [id])
+  type              String
+  reason            String
+  photos            String?
+  refundAmount      Float?
+  reverseExpress    String?
+  reverseTrackingNo String?
+  status            String     @default("OPEN")
+  result            String?
+  handlerNote       String?
+  handledAt         DateTime?
+  handledBy         String?
+  note              String?
+  createdAt         DateTime   @default(now())
+  updatedAt         DateTime   @updatedAt
+}
+
+/**
+ * 系统参数（键值）
+ */
+model Setting {
+  id        Int      @id @default(autoincrement())
+  key       String   @unique
+  value     String
+  updatedAt DateTime @updatedAt
+}

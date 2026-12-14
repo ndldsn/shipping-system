@@ -1,6 +1,7 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { useState } from 'react'
 import { toast } from 'sonner'
+import { ImportCsvButton } from '@/components/import-csv-button'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
@@ -211,6 +212,13 @@ export function ProductsPage() {
           </p>
         </div>
         <div className='flex items-center gap-2'>
+          <ImportCsvButton
+            kind='products'
+            onImported={() => {
+              qc.invalidateQueries({ queryKey: ['products'] })
+              qc.invalidateQueries({ queryKey: ['base'] })
+            }}
+          />
           <Button variant='outline' size='sm' onClick={() => exportCsv('products')}>
             导出 CSV
           </Button>

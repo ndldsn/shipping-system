@@ -5,19 +5,26 @@ import {
   Get,
   Module,
   Param,
+  Post,
   Put,
   Query,
   Res,
+  UploadedFile,
   UseGuards,
+  UseInterceptors,
 } from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
+import { FileInterceptor } from '@nestjs/platform-express';
 import { Type } from 'class-transformer';
 import { IsInt, IsOptional, IsString, MaxLength, Min } from 'class-validator';
 import type { Response } from 'express';
-import { createReadStream, existsSync } from 'fs';
-import { join } from 'path';
+import { copyFileSync, createReadStream, existsSync, writeFileSync } from 'fs';
+import { memoryStorage } from 'multer';
+import { isAbsolute, join, resolve } from 'path';
 import { JwtAuthGuard } from '../auth/jwt-auth.guard.js';
 import { PrismaService } from '../prisma/prisma.service.js';
 import { ORDER_STATUS_LABEL, OrderStatus } from '../shared/order-state/order-status.js';
+import { csvRowsToObjects, parseCsv } from './csv.parser.js';
 
 type Kind = 'orders' | 'products' | 'customers';
 
@@ -52,6 +59,13 @@ class UpdateSettingsDto {
   revisitDays?: number;
 }
 
+/** 从 DATABASE_URL 解析 SQLite 文件真实路径，兼容相对 ./dev.db 与绝对 /data/dev.db */
+function resolveDbPath(config: ConfigService): string {
+  const raw = config.get<string>('DATABASE_URL') || 'file:./dev.db';
+  const url = raw.startsWith('file:') ? raw.slice(5) : raw;
+  return isAbsolute(url) ? url : resolve(process.cwd(), url);
+}
+
 function csvEscape(v: unknown): string {
   if (v === null || v === undefined) return '';
   const s = String(v);
@@ -67,7 +81,125 @@ function toCsv(headers: string[], rows: unknown[][]): string {
 @UseGuards(JwtAuthGuard)
 @Controller('system')
 export class SystemController {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly config: ConfigService,
+  ) {}
+
+  /** 批量导入 CSV：按表头映射批量新建，返回成功/跳过条数。导出文件可直接再导入（订单为新建初始单） */
+  @Post('import/:kind')
+  async importCsv(
+    @Param('kind') kind: Kind,
+    @Body() dto: { csv: string },
+  ) {
+    if (!dto?.csv || typeof dto.csv !== 'string') {
+      throw new BadRequestException('缺少 CSV 内容');
+    }
+    const rows = csvRowsToObjects(parseCsv(dto.csv));
+    if (rows.length === 0) throw new BadRequestException('CSV 无数据行');
+
+    const num = (v: string | undefined): number | undefined => {
+      if (v === undefined || v === '') return undefined;
+      const n = Number(v);
+      return Number.isFinite(n) ? n : undefined;
+    };
+    const text = (v: string | undefined): string | undefined =>
+      v && v.trim() !== '' ? v.trim() : undefined;
+
+    let created = 0;
+    let skipped = 0;
+    const errors: string[] = [];
+
+    try {
+      if (kind === 'customers') {
+        for (const r of rows) {
+          const name = text(r['姓名']);
+          if (!name) { skipped++; continue; }
+          try {
+            await this.prisma.customer.create({
+              data: {
+                name,
+                wechat: text(r['微信']),
+                phone: text(r['手机']),
+                province: text(r['省']),
+                city: text(r['市']),
+                district: text(r['区']),
+                address: text(r['详细地址']),
+                remark: text(r['备注']),
+              },
+            });
+            created++;
+          } catch (e) {
+            skipped++;
+            if (errors.length < 5) errors.push(String((e as Error).message).slice(0, 120));
+          }
+        }
+      } else if (kind === 'products') {
+        for (const r of rows) {
+          const name = text(r['款名']);
+          if (!name) { skipped++; continue; }
+          try {
+            await this.prisma.product.create({
+              data: {
+                name,
+                sourcePlace: text(r['货源地']),
+                category: text(r['分类']),
+                material: text(r['材质']),
+                costPrice: num(r['档口价']) ?? 0,
+                dropshipPrice: num(r['代发价']) ?? 0,
+                colorList: text(r['颜色']),
+                sizeList: text(r['尺码']),
+                status: text(r['状态']) ?? 'active',
+              },
+            });
+            created++;
+          } catch (e) {
+            skipped++;
+            if (errors.length < 5) errors.push(String((e as Error).message).slice(0, 120));
+          }
+        }
+      } else if (kind === 'orders') {
+        for (const r of rows) {
+          const productName = text(r['款名']);
+          const receiverPhone = text(r['电话']);
+          if (!productName || !receiverPhone) { skipped++; continue; }
+          try {
+            await this.prisma.salesOrder.create({
+              data: {
+                // orderNo 由 schema 默认值/应用层生成？此处用时间戳+序号兜底，确保唯一
+                orderNo: `IMP-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+                status: 'PENDING_CONFIRM',
+                productName,
+                color: text(r['颜色']) ?? '',
+                size: text(r['尺码']) ?? '',
+                quantity: num(r['数量']) ?? 1,
+                dropshipPrice: num(r['代发价']) ?? 0,
+                quoteAmount: num(r['代购报价']) ?? 0,
+                wechatName: text(r['微信名']),
+                receiverName: text(r['收件人']) ?? '',
+                receiverPhone,
+                province: text(r['省']) ?? '',
+                city: text(r['市']) ?? '',
+                district: text(r['区']) ?? '',
+                address: text(r['详细地址']) ?? '',
+                orderedAt: new Date(),
+              },
+            });
+            created++;
+          } catch (e) {
+            skipped++;
+            if (errors.length < 5) errors.push(String((e as Error).message).slice(0, 120));
+          }
+        }
+      } else {
+        throw new BadRequestException('暂不支持导入该类型');
+      }
+    } catch (e) {
+      if (e instanceof BadRequestException) throw e;
+    }
+
+    return { created, skipped, total: rows.length, errors };
+  }
 
   @Get('export/:kind')
   async export(@Param('kind') kind: Kind, @Res() res: Response) {
@@ -160,9 +292,9 @@ export class SystemController {
 
   @Get('backup')
   backup(@Res() res: Response) {
-    const dbPath = join(process.cwd(), 'prisma', 'dev.db');
+    const dbPath = resolveDbPath(this.config);
     if (!existsSync(dbPath)) {
-      throw new BadRequestException('数据库文件不存在');
+      throw new BadRequestException(`数据库文件不存在: ${dbPath}`);
     }
     const stamp = new Date().toISOString().replace(/[:T]/g, '-').slice(0, 19);
     res.setHeader('Content-Type', 'application/octet-stream');
@@ -171,6 +303,43 @@ export class SystemController {
       `attachment; filename="shipping-backup-${stamp}.db"`,
     );
     createReadStream(dbPath).pipe(res);
+  }
+
+  /**
+   * 恢复数据库：上传 .db 文件，校验 SQLite 头后覆盖当前库。
+   * 覆盖前自动备份当前库为 xxx.db.bak。注意：Prisma 持有旧文件句柄，需重启容器后新库才完全生效。
+   */
+  @Post('restore')
+  @UseInterceptors(
+    FileInterceptor('file', {
+      storage: memoryStorage(),
+      limits: { fileSize: 200 * 1024 * 1024 },
+      fileFilter: (_req, file, cb) => {
+        if (!file.originalname.toLowerCase().endsWith('.db')) {
+          cb(new BadRequestException('仅支持 .db 数据库文件'), false);
+          return;
+        }
+        cb(null, true);
+      },
+    }),
+  )
+  restore(@UploadedFile() file?: Express.Multer.File) {
+    if (!file) throw new BadRequestException('未收到文件');
+    // 校验 SQLite 文件头：前 16 字节应为 "SQLite format 3\0"
+    const header = file.buffer.subarray(0, 16).toString('utf8');
+    if (!header.startsWith('SQLite format 3')) {
+      throw new BadRequestException('文件不是有效的 SQLite 数据库');
+    }
+    const dbPath = resolveDbPath(this.config);
+    // 覆盖前先备份当前库
+    if (existsSync(dbPath)) {
+      copyFileSync(dbPath, `${dbPath}.bak`);
+    }
+    writeFileSync(dbPath, file.buffer);
+    return {
+      restored: true,
+      note: '数据库已恢复，请重启 server 容器使新库完全生效',
+    };
   }
 
   /** 全局 ⌘K 搜索：订单 / 运单 / 商品 / 客户 / 档口 */

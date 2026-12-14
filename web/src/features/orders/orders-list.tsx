@@ -3,6 +3,7 @@ import { Link, useSearch } from '@tanstack/react-router'
 import { Fragment, useState } from 'react'
 import { ChevronDown, ChevronRight } from 'lucide-react'
 import { toast } from 'sonner'
+import { ImportCsvButton } from '@/components/import-csv-button'
 import { Button } from '@/components/ui/button'
 import { ConfirmDialog } from '@/components/confirm-dialog'
 import { Input } from '@/components/ui/input'
@@ -107,6 +108,10 @@ export function OrdersListPage() {
           <p className='text-sm text-muted-foreground'>收单 → 确认 → 档口备货</p>
         </div>
         <div className='flex items-center gap-2'>
+          <ImportCsvButton
+            kind='orders'
+            onImported={() => qc.invalidateQueries({ queryKey: ['orders'] })}
+          />
           <Button variant='outline' size='sm' onClick={() => exportCsv('orders')}>
             导出 CSV
           </Button>

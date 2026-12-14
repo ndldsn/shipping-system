@@ -949,6 +949,17 @@ export async function uploadFile(file: File) {
 
 async function downloadBlob(path: string, fallbackName: string) {
   const res = await api.get<Blob>(path, { responseType: 'blob' })
+  // 后端出错时也会返回 blob（错误 JSON），需识别并抛出，否则表现为"点击没反应"
+  const contentType = String(res.headers['content-type'] ?? '')
+  if (contentType.includes('application/json')) {
+    const text = await res.data.text()
+    try {
+      const body = JSON.parse(text)
+      throw new Error(body.message || '下载失败')
+    } catch (e) {
+      throw e instanceof Error ? e : new Error('下载失败')
+    }
+  }
   const url = URL.createObjectURL(res.data)
   const a = document.createElement('a')
   a.href = url
@@ -970,6 +981,32 @@ export function exportCsv(
 
 export function downloadBackup() {
   return downloadBlob('/system/backup', 'shipping-backup.db')
+}
+
+export interface ImportResult {
+  created: number
+  skipped: number
+  total: number
+  errors: string[]
+}
+
+/** 导入 CSV：前端读文件为文本，交给后端解析入库 */
+export async function importCsv(kind: 'orders' | 'products' | 'customers', file: File) {
+  const csv = await file.text()
+  const { data } = await api.post<ImportResult>(`/system/import/${kind}`, { csv })
+  return data
+}
+
+/** 恢复数据库：上传 .db 文件覆盖当前库（后端会先备份当前库） */
+export async function restoreDatabase(file: File) {
+  const form = new FormData()
+  form.append('file', file)
+  const { data } = await api.post<{ restored: boolean; note: string }>(
+    '/system/restore',
+    form,
+    { headers: { 'Content-Type': 'multipart/form-data' }, timeout: 60000 }
+  )
+  return data
 }
 
 // ---------- 全局搜索（⌘K） ----------

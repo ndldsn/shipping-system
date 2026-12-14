@@ -3,7 +3,7 @@ dist/
 .env
 *.db
 data/
-uploads/
+/uploads/
 .git/
 .gitattributes
 *.log

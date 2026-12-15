@@ -1,126 +1,100 @@
-<p align="center">
-  <a href="http://nestjs.com/" target="blank"><img src="https://nestjs.com/img/logo-small.svg" width="120" alt="Nest Logo" /></a>
-</p>
+# 后端（server）
 
-[circleci-image]: https://img.shields.io/circleci/build/github/nestjs/nest/master?token=abc123def456
-[circleci-url]: https://circleci.com/gh/nestjs/nest
+出货管理系统后端。NestJS + Prisma + SQLite，提供全部业务接口，供 `web/` 前端调用。
 
-  <p align="center">A progressive <a href="http://nodejs.org" target="_blank">Node.js</a> framework for building efficient and scalable server-side applications.</p>
-    <p align="center">
-<a href="https://www.npmjs.com/~nestjscore" target="_blank"><img src="https://img.shields.io/npm/v/@nestjs/core.svg" alt="NPM Version" /></a>
-<a href="https://www.npmjs.com/~nestjscore" target="_blank"><img src="https://img.shields.io/npm/l/@nestjs/core.svg" alt="Package License" /></a>
-<a href="https://www.npmjs.com/~nestjscore" target="_blank"><img src="https://img.shields.io/npm/dm/@nestjs/common.svg" alt="NPM Downloads" /></a>
-<a href="https://circleci.com/gh/nestjs/nest" target="_blank"><img src="https://img.shields.io/circleci/build/github/nestjs/nest/master" alt="CircleCI" /></a>
-<a href="https://discord.gg/G7Qnnhy" target="_blank"><img src="https://img.shields.io/badge/discord-online-brightgreen.svg" alt="Discord"/></a>
-<a href="https://opencollective.com/nest#backer" target="_blank"><img src="https://opencollective.com/nest/backers/badge.svg" alt="Backers on Open Collective" /></a>
-<a href="https://opencollective.com/nest#sponsor" target="_blank"><img src="https://opencollective.com/nest/sponsors/badge.svg" alt="Sponsors on Open Collective" /></a>
-  <a href="https://paypal.me/kamilmysliwiec" target="_blank"><img src="https://img.shields.io/badge/Donate-PayPal-ff3f59.svg" alt="Donate us"/></a>
-    <a href="https://opencollective.com/nest#sponsor"  target="_blank"><img src="https://img.shields.io/badge/Support%20us-Open%20Collective-41B883.svg" alt="Support us"></a>
-  <a href="https://twitter.com/nestframework" target="_blank"><img src="https://img.shields.io/twitter/follow/nestframework.svg?style=social&label=Follow" alt="Follow us on Twitter"></a>
-</p>
-  <!--[![Backers on Open Collective](https://opencollective.com/nest/backers/badge.svg)](https://opencollective.com/nest#backer)
-  [![Sponsors on Open Collective](https://opencollective.com/nest/sponsors/badge.svg)](https://opencollective.com/nest#sponsor)-->
+## 技术栈
 
-## Description
+| 用途 | 选型 |
+| --- | --- |
+| 框架 | NestJS 12（ESM，`nodenext` 模块解析） |
+| ORM | Prisma 6 |
+| 数据库 | SQLite |
+| 认证 | passport-jwt + `@nestjs/jwt` |
+| 校验 | class-validator + class-transformer（全局 `ValidationPipe`） |
+| 测试 | Vitest 4 |
+| Lint | oxlint（不是 ESLint） |
 
-[Nest](https://github.com/nestjs/nest) framework TypeScript starter repository.
-
-## Project setup
+## 本地开发
 
 ```bash
-$ pnpm install
+pnpm install
+cp .env.example .env          # 默认值可直接跑本地开发
+npx prisma db push            # 项目无 migrations，用 db push 同步表结构
+node scripts/seed.mjs         # 初始化管理员 admin / admin123
+pnpm start:dev                # http://localhost:3000/api
 ```
 
-## Compile and run the project
+`.env` 只有 `DATABASE_URL`、`JWT_SECRET`、`JWT_EXPIRES_SECONDS`、`PORT` 四个键会被读取；`scripts/seed.mjs` 另读 `SEED_USERNAME` / `SEED_PASSWORD`。
+
+启动成功后日志会打印 `API listening on http://localhost:3000/api`。全部路由带 `api` 全局前缀。
+
+## 常用命令
+
+| 命令 | 作用 |
+| --- | --- |
+| `pnpm start:dev` | 监听模式启动 |
+| `pnpm build` | `nest build`，产物在 `dist/` |
+| `pnpm start:prod` | 运行构建产物（`node dist/main`） |
+| `pnpm lint` | oxlint（含类型检查），配置见 `.oxlintrc.json` |
+| `pnpm format` | Prettier |
+| `pnpm test` | Vitest 单元测试 |
+| `pnpm test:e2e` | Vitest e2e（`vitest.config.e2e.ts`） |
+
+## 目录结构
+
+```
+src/
+├── main.ts           启动入口：全局前缀、CORS、上传静态目录、全局校验管道
+├── app.module.ts     根模块
+├── prisma/           PrismaService
+├── auth/             JWT 登录与守卫
+├── orders/           销售订单、明细、收款、订单日志
+├── products/         商品款式（关联档口）
+├── customers/        客户
+├── base/             基础数据（分类/颜色/尺码/快递/货源地/材质）
+├── stalls/           档口
+├── shipments/        发货与物流段
+├── aftersales/       售后
+├── dashboard/        仪表盘汇总
+├── reports/          统计报表
+├── uploads/          图片上传
+├── system/           系统参数、备份恢复、CSV 导入导出、全局搜索
+├── pickup/           档口自提（独立表，与订单/款式档案解耦）
+└── shared/           单号生成、订单状态机
+```
+
+**没有 `AppController` / `AppService`**——Nest 脚手架默认会生成这两个示例文件，本项目未保留。所有接口都在上面的功能模块里，新增路由请加到对应模块，不要新建根控制器。
+
+`system` 模块的控制器直接写在 `system.module.ts` 内，没有独立的 controller 文件。
+
+## 数据库
+
+`prisma/schema.prisma` 定义 20 个模型。**本项目不使用 migrations**，改 schema 后用：
 
 ```bash
-# development
-$ pnpm run start
-
-# watch mode
-$ pnpm run start:dev
-
-# production mode
-$ pnpm run start:prod
+npx prisma db push
 ```
 
-## Run tests
+Docker 镜像启动时会自动执行 `prisma db push --skip-generate`（见 `Dockerfile`），所以线上随容器启动自动同步表结构。一次性数据修复写成 `scripts/*.mjs`，需手动执行。
 
-```bash
-# unit tests
-$ pnpm run test
+> ⚠️ SQLite 删除列会重建整张表。**删除或修改字段前务必先备份 `prisma/dev.db`**，再执行 `db push`，之后核对各表行数与接口回归。
 
-# e2e tests
-$ pnpm run test:e2e
+## 与前端对接
 
-# test coverage
-$ pnpm run test:cov
-```
+接口统一在 `/api` 前缀下，前端通过 nginx 反代访问，不直连 3000 端口。DTO 用 class-validator 装饰器声明，全局管道开启了 `forbidNonWhitelisted`——**DTO 里没声明的字段传进来会直接 400**。
 
-## Deployment
+## 部署
 
-When you're ready to deploy your NestJS application to production, there are some key steps you can take to ensure it runs as efficiently as possible. Check out the [deployment documentation](https://docs.nestjs.com/deployment) for more information.
+生产用 Docker Compose 部署，服务器只拉镜像不构建。完整步骤见 `../docs/DEPLOY.md`。
 
-If you are looking for a cloud-based platform to deploy your NestJS application, check out [Mau](https://mau.nestjs.com), our official platform for deploying NestJS applications on AWS. Mau makes deployment straightforward and fast, requiring just a few simple steps:
+`package.json` 里的 `deploy` 脚本和 `@nestjs/mau` 依赖是脚手架残留，本项目未使用；实际部署路径是 Docker Compose + GitHub Actions 构建镜像。
 
-```bash
-$ pnpm install -g @nestjs/mau
-$ mau deploy
-```
+## 关于 NestJS Observe
 
-With Mau, you can deploy your application in just a few clicks, allowing you to focus on building features rather than managing infrastructure.
+`@nestjs/observe` 已列入依赖，但**源码中没有任何引用**，`app.module.ts` 里没有 `ObserveModule`，应用不会上报任何遥测数据。
 
-## Observability
+如需接入，这是需要主动执行的步骤：运行 `npx @nestjs/observe link` 并把 `OBSERVE_APP_KEY` / `OBSERVE_APP_SECRET` 写入 `.env`，再在 `app.module.ts` 的 `imports` 中挂载 `ObserveModule`。具体写法请查该包自身文档，本仓库没有示例。
 
-In production applications, observability is essential for understanding how your system behaves, detecting issues early, and maintaining reliable performance.
+## 更多
 
-[NestJS Observe](https://observe.nestjs.com) automatically instruments your NestJS application, giving you deep visibility into your system with minimal setup:
-
-- **Distributed tracing:** Follow requests across services and understand how they flow through your system.
-- **Waterfall analysis:** Visualize request execution and identify slow operations, bottlenecks, and unexpected delays.
-- **Performance analysis:** Analyze application performance in real time and quickly pinpoint areas that need optimization.
-- **Metrics:** Track key application and infrastructure metrics to understand system health and performance trends.
-- **Logging:** Centralize and correlate logs with traces and other telemetry to make debugging easier.
-- **Error tracking:** Detect errors quickly and investigate their root causes with the surrounding context.
-- **SLA monitoring:** Track service-level objectives and identify when your application is approaching or exceeding defined thresholds.
-- **Alarms and alerts:** Set up alerts for critical errors, performance degradation, SLA violations, and other anomalies so your team can react quickly.
-
-This project is already instrumented. To connect it, run this and approve the code it prints at [observe.nestjs.com/link](https://observe.nestjs.com/link) - signing up for free if you have no account:
-
-```bash
-$ npx @nestjs/observe link
-```
-
-It writes the app key and secret into `.env` and makes every `nest start` script (`start`, `start:dev`, `start:debug`) load it. In production, set `OBSERVE_APP_KEY` and `OBSERVE_APP_SECRET` in the environment instead.
-
-Or do it by hand: create an application and an API key at [observe.nestjs.com](https://observe.nestjs.com), and set the pair as `OBSERVE_APP_KEY` and `OBSERVE_APP_SECRET` in the environment the app runs in.
-
-The free plan needs no payment details and covers 300,000 events a month. You can also browse the [live demo](https://www.observe-demo.nestjs.com/dashboard) first - the whole dashboard over a busy service's data, with nothing to install.
-
-## Resources
-
-Check out a few resources that may come in handy when working with NestJS:
-
-- Visit the [NestJS Documentation](https://docs.nestjs.com) to learn more about the framework.
-- For questions and support, please visit our [Discord channel](https://discord.gg/G7Qnnhy).
-- To dive deeper and get more hands-on experience, check out our official video [courses](https://courses.nestjs.com/).
-- Deploy your application to AWS with the help of [NestJS Mau](https://mau.nestjs.com) in just a few clicks.
-- Auto-instrument your application with [NestJS Observe](https://observe.nestjs.com). Distributed tracing, metrics, and logging made easy. Error tracking and performance monitoring for your NestJS applications.
-- Visualize your application graph and interact with the NestJS application in real-time using [NestJS Devtools](https://devtools.nestjs.com).
-- Need help with your project (part-time to full-time)? Check out our official [enterprise support](https://enterprise.nestjs.com).
-- To stay in the loop and get updates, follow us on [X](https://x.com/nestframework) and [LinkedIn](https://linkedin.com/company/nestjs).
-- Looking for a job, or have a job to offer? Check out our official [Jobs board](https://jobs.nestjs.com).
-
-## Support
-
-Nest is an MIT-licensed open source project. It can grow thanks to the sponsors and support by the amazing backers. If you'd like to join them, please [read more here](https://docs.nestjs.com/support).
-
-## Stay in touch
-
-- Author - [Kamil Myśliwiec](https://twitter.com/kammysliwiec)
-- Website - [https://nestjs.com](https://nestjs.com/)
-- Twitter - [@nestframework](https://twitter.com/nestframework)
-
-## License
-
-Nest is [MIT licensed](https://github.com/nestjs/nest/blob/master/LICENSE).
+- 项目约定与模块细节见 `AGENTS.md`（`CLAUDE.md` 引用同一份内容）。

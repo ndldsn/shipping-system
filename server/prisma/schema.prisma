@@ -152,8 +152,6 @@ model SalesOrderItem {
   /// 该款缺货退款结清：不再到货/质检/发货
   refundedAt    DateTime?
   refundAmount  Float?
-  /// 档口自提：该款已从档口提回（null = 未提）
-  pickedUpAt    DateTime?
   createdAt     DateTime      @default(now())
   /// 该款式到货质检记录（一款一条）
   receivingQcs  ReceivingQc[]

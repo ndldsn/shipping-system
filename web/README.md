@@ -1,131 +1,66 @@
-# Shadcn Admin Dashboard
+# 前端（web）
 
-Admin Dashboard UI crafted with Shadcn and Vite. Built with responsiveness and accessibility in mind.
+出货管理系统前端。React + Vite 单页应用，构建产物由 nginx 托管，`/api` 反代到后端。
 
-![alt text](public/images/shadcn-admin.png)
+## 技术栈
 
-I've been creating dashboard UIs at work and for my personal projects. I always wanted to make a reusable collection of dashboard UI for future projects; and here it is now. While I've created a few custom components, some of the code is directly adapted from ShadcnUI examples.
+| 用途 | 选型 |
+| --- | --- |
+| UI 框架 | React 19 |
+| 构建 | Vite 8 |
+| 路由 | TanStack Router 1.x（文件式路由，`src/routes/`） |
+| 数据请求 | TanStack Query 5 + axios（`src/lib/api.ts`） |
+| 样式 | TailwindCSS 4 + Radix UI（shadcn/ui 组件体系） |
+| 表单校验 | react-hook-form 7 + Zod 4 |
+| 测试 | Vitest 4（浏览器模式，Playwright） |
+| Lint / 格式 | ESLint 10 / Prettier |
 
-> This is not a starter project (template) though. I'll probably make one in the future.
+## 本地开发
 
-## Features
-
-- Light/dark mode
-- Responsive
-- Accessible
-- With built-in Sidebar component
-- Global search command
-- 10+ pages
-- Extra custom components
-- RTL support
-
-<details>
-<summary>Customized Components (click to expand)</summary>
-
-This project uses Shadcn UI components, but some have been slightly modified for better RTL (Right-to-Left) support and other improvements. These customized components differ from the original Shadcn UI versions.
-
-If you want to update components using the Shadcn CLI (e.g., `npx shadcn@latest add <component>`), it's generally safe for non-customized components. For the listed customized ones, you may need to manually merge changes to preserve the project's modifications and avoid overwriting RTL support or other updates.
-
-> If you don't require RTL support, you can safely update the 'RTL Updated Components' via the Shadcn CLI, as these changes are primarily for RTL compatibility. The 'Modified Components' may have other customizations to consider.
-
-### Modified Components
-
-- scroll-area
-- sonner
-- separator
-
-### RTL Updated Components
-
-- alert-dialog
-- calendar
-- command
-- dialog
-- dropdown-menu
-- select
-- table
-- sheet
-- sidebar
-- switch
-
-**Notes:**
-
-- **Modified Components**: These have general updates, potentially including RTL adjustments.
-- **RTL Updated Components**: These have specific changes for RTL language support (e.g., layout, positioning).
-- For implementation details, check the source files in `src/components/ui/`.
-- All other Shadcn UI components in the project are standard and can be safely updated via the CLI.
-
-</details>
-
-## Tech Stack
-
-**UI:** [ShadcnUI](https://ui.shadcn.com) (TailwindCSS + RadixUI)
-
-**Build Tool:** [Vite](https://vitejs.dev/)
-
-**Routing:** [TanStack Router](https://tanstack.com/router/latest)
-
-**Type Checking:** [TypeScript](https://www.typescriptlang.org/)
-
-**Linting/Formatting:** [ESLint](https://eslint.org/) & [Prettier](https://prettier.io/)
-
-**Icons:** [Lucide Icons](https://lucide.dev/icons/), [Tabler Icons](https://tabler.io/icons) (Brand icons only)
-
-## Run Locally
-
-Clone the project
+包管理器是 **pnpm**（`package.json` 里 `packageManager` 已锁定版本，`pnpm-lock.yaml` 为唯一锁文件）。
 
 ```bash
-  git clone https://github.com/satnaing/shadcn-admin.git
+pnpm install
+pnpm dev        # http://localhost:5173
 ```
 
-Go to the project directory
+开发服务器需要后端同时运行在 `localhost:3000`。`vite.config.ts` 已把 `/api` 代理到 `http://localhost:3000`，无需配置跨域。后端的启动方式见 `../docs/DEPLOY.md` 附录 B。
 
-```bash
-  cd shadcn-admin
+## 常用命令
+
+| 命令 | 作用 |
+| --- | --- |
+| `pnpm dev` | 开发服务器 |
+| `pnpm build` | `tsc -b && vite build`，产物在 `dist/` |
+| `pnpm preview` | 预览构建产物 |
+| `pnpm lint` | ESLint |
+| `pnpm format` | Prettier 写入 |
+| `pnpm test` | Vitest（无头浏览器） |
+| `pnpm test:browser:install` | 首次跑测试前安装 Chromium |
+
+## 目录结构
+
+```
+src/
+├── routes/          文件式路由（TanStack Router 自动生成 routeTree.gen.ts）
+├── features/        按业务域划分的页面与组件
+├── components/      通用组件（layout / ui / 业务公共件）
+├── lib/api.ts       全部后端接口的类型定义与调用封装
+└── assets/          静态资源与图标
 ```
 
-Install dependencies (pnpm 10 or newer)
+业务页面位于 `src/features/`，与侧边栏导航一一对应：仪表盘、销售订单（含新建/详情/统计）、发货管理、售后管理、商品款式、客户管理、档口管理、档口自提、统计分析、基础数据、设置。
 
-```bash
-  pnpm install
-```
+`src/features/` 下另有 `apps`、`chats`、`tasks`、`users` 四个目录及其路由，是初始化时沿用的上游示例页，**未接入侧边栏导航、也不调用本系统接口**。改动业务时不必参照它们。
 
-Start the server
+## 与后端对接
 
-```bash
-  pnpm run dev
-```
+- 接口基础路径取自 `import.meta.env.VITE_API_BASE`，缺省为 `/api`。
+- 所有请求封装集中在 `src/lib/api.ts`，类型与后端 DTO 手动保持一致，改动接口时两边要同步。
+- 文件上传走 `POST /api/uploads`（8MB 上限，仅 jpg/png/webp/gif）；数据库恢复走 `POST /api/system/restore`（200MB 上限）。这两处的反代层限制见 `../docs/DEPLOY.md` 第 3.3 节。
 
-## Sponsoring this project ❤️
+## 部署
 
-If you find this project helpful or use this in your own work, consider [sponsoring me](https://github.com/sponsors/satnaing) to support development and maintenance. You can [buy me a coffee](https://buymeacoffee.com/satnaing) as well. Don’t worry, every penny helps. Thank you! 🙏
+前端不单独部署，随 `docker compose` 一起走：镜像由 GitHub Actions 构建并推到 Docker Hub，容器内用 nginx 托管 `dist/` 并反代 `/api`。完整步骤见 `../docs/DEPLOY.md`。
 
-For questions or sponsorship inquiries, feel free to reach out at [satnaingdev@gmail.com](mailto:satnaingdev@gmail.com).
-
-### Current Sponsors
-
-<table>
-  <tr>
-    <td align="center" width="140">
-      <a href="https://www.shadcnblocks.com/admin-dashboard">
-        <picture>
-          <source media="(prefers-color-scheme: dark)" srcset=".github/assets/sponsors/shadcnblocks-white.svg">
-          <img src=".github/assets/sponsors/shadcnblocks.svg" alt="" height="64">
-        </picture>
-        <br>
-        <b>Shadcnblocks</b>
-      </a>
-    </td>
-    <td align="center" width="140">
-      <a href="mailto:satnaingdev@gmail.com?subject=shadcn-admin%20sponsorship">Your logo here</a>
-    </td>
-  </tr>
-</table>
-
-## Author
-
-Crafted with 🤍 by [@satnaing](https://github.com/satnaing)
-
-## License
-
-Licensed under the [MIT License](https://choosealicense.com/licenses/mit/)
+`nginx.conf` 是容器内实际生效的反代配置（`Dockerfile` 里拷到 `/etc/nginx/conf.d/default.conf`），改动上传大小或超时策略请改这个文件，而不是宿主机配置。

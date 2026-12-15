@@ -120,7 +120,13 @@ server {
     ssl_certificate     /etc/letsencrypt/live/shop.example.com/fullchain.pem;
     ssl_certificate_key /etc/letsencrypt/live/shop.example.com/privkey.pem;
 
-    client_max_body_size 20m;
+    # 请求体上限：必须 ≥ 200MB，否则「数据库恢复」功能会在这一层被 413 拦掉。
+    # 完整链路见 2.4 节：宿主机 200m → 容器内 nginx 10m（恢复接口单独 200m）→ 后端 8m / 200m。
+    client_max_body_size 200m;
+
+    # 上传大文件时放宽超时，避免慢网络下请求体传输被掐断
+    proxy_read_timeout 300s;
+    proxy_send_timeout 300s;
 
     location / {
         proxy_pass http://127.0.0.1:8080;   # = WEB_PORT
@@ -145,7 +151,22 @@ shop.example.com {
 }
 ```
 
-Caddy 自动申请 HTTPS 证书，最省事。
+Caddy 自动申请 HTTPS 证书，最省事。它默认不限请求体大小，所以不用像 Nginx 那样配 `client_max_body_size`；如果自行加过限制，请确保 ≥ 200MB，否则数据库恢复会失败。
+
+### 3.3 上传大小限制链路（排障必看）
+
+上传相关接口的大小限制分布在三处，任何一处设小都会导致 413 或 `File too large`。改动任何一层都要同步：
+
+| 层 | 限制 | 位置 |
+| --- | --- | --- |
+| 宿主机 Nginx | 200m | 本文 3.1 的 `client_max_body_size` |
+| web 容器 nginx | 全局 10m；`/api/system/restore` 单独 200m | `web/nginx.conf` |
+| 后端 multer | 图片 8MB；数据库恢复 200MB | `server/src/uploads/uploads.module.ts`、`server/src/system/system.module.ts` |
+
+- **图片上传**（`POST /api/uploads`）：实际生效上限是 8MB，容器 nginx 的 10m 只是留出 multipart 开销余量。只接受 `jpg / jpeg / png / webp / gif`，其它扩展名返回 400。
+- **数据库恢复**（`POST /api/system/restore`）：实际生效上限 200MB，只接受 `.db` 且校验 SQLite 文件头。
+
+若页面提示上传失败，先看 `docker compose logs --tail=50 web`：出现 `client intended to send too large body` 说明卡在容器 nginx；出现 `File too large` 则是后端 multer。
 
 ---
 
@@ -256,7 +277,7 @@ docker compose restart web                    # 重解析
 ```bash
 # 后端
 cd server
-cp .env.example .env 2>/dev/null || true   # 按需填写 DATABASE_URL/JWT_SECRET/PORT
+cp .env.example .env    # 默认值可直接跑本地开发；生产请改 JWT_SECRET（openssl rand -hex 32）
 pnpm install
 npx prisma db push && node scripts/seed.mjs
 pnpm build && node dist/main
@@ -266,3 +287,5 @@ cd web
 pnpm install
 pnpm dev        # http://localhost:5173，vite 已配 /api -> localhost:3000 代理
 ```
+
+`.env` 中**只有 `DATABASE_URL`、`JWT_SECRET`、`JWT_EXPIRES_SECONDS`、`PORT` 四个键会被读取**，`scripts/seed.mjs` 另外读 `SEED_USERNAME` / `SEED_PASSWORD`。注意 token 有效期键名是 `JWT_EXPIRES_SECONDS`（秒），写成 `JWT_EXPIRES="7d"` 不会生效。

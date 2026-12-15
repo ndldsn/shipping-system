@@ -19,6 +19,7 @@ import {
   Database,
   SlidersHorizontal,
   KeyRound,
+  PackageCheck,
 } from 'lucide-react'
 import { type SidebarData } from '../types'
 
@@ -93,6 +94,11 @@ export const sidebarData: SidebarData = {
           title: '档口管理',
           url: '/stalls',
           icon: Store,
+        },
+        {
+          title: '档口自提',
+          url: '/pickup',
+          icon: PackageCheck,
         },
       ],
     },

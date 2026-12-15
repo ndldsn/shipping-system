@@ -35,11 +35,14 @@ export class ProductsService {
     if (query.sourcePlace) where.sourcePlace = query.sourcePlace;
     if (query.category) where.category = query.category;
     if (query.material) where.material = query.material;
+    if (query.stallId) where.stallId = query.stallId;
     const [total, rows] = await this.prisma.$transaction([
       this.prisma.product.count({ where }),
       this.prisma.product.findMany({
         where,
-        include: { stall: { select: { id: true, name: true } } },
+        include: {
+          stall: { select: { id: true, name: true, address: true } },
+        },
         orderBy: { updatedAt: 'desc' },
         skip: (page - 1) * pageSize,
         take: pageSize,

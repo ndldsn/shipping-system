@@ -29,6 +29,7 @@ import { Route as AuthenticatedShipmentsIndexRouteImport } from './routes/_authe
 import { Route as AuthenticatedSettingsIndexRouteImport } from './routes/_authenticated/settings/index'
 import { Route as AuthenticatedReportsIndexRouteImport } from './routes/_authenticated/reports/index'
 import { Route as AuthenticatedProductsIndexRouteImport } from './routes/_authenticated/products/index'
+import { Route as AuthenticatedPickupIndexRouteImport } from './routes/_authenticated/pickup/index'
 import { Route as AuthenticatedOrdersIndexRouteImport } from './routes/_authenticated/orders/index'
 import { Route as AuthenticatedOrderStatsIndexRouteImport } from './routes/_authenticated/order-stats/index'
 import { Route as AuthenticatedHelpCenterIndexRouteImport } from './routes/_authenticated/help-center/index'
@@ -150,6 +151,12 @@ const AuthenticatedProductsIndexRoute =
   AuthenticatedProductsIndexRouteImport.update({
     id: '/products/',
     path: '/products/',
+    getParentRoute: () => AuthenticatedRouteRoute,
+  } as any)
+const AuthenticatedPickupIndexRoute =
+  AuthenticatedPickupIndexRouteImport.update({
+    id: '/pickup/',
+    path: '/pickup/',
     getParentRoute: () => AuthenticatedRouteRoute,
   } as any)
 const AuthenticatedOrdersIndexRoute =
@@ -281,6 +288,7 @@ export interface FileRoutesByFullPath {
   '/help-center/': typeof AuthenticatedHelpCenterIndexRoute
   '/order-stats/': typeof AuthenticatedOrderStatsIndexRoute
   '/orders/': typeof AuthenticatedOrdersIndexRoute
+  '/pickup/': typeof AuthenticatedPickupIndexRoute
   '/products/': typeof AuthenticatedProductsIndexRoute
   '/reports/': typeof AuthenticatedReportsIndexRoute
   '/settings/': typeof AuthenticatedSettingsIndexRoute
@@ -318,6 +326,7 @@ export interface FileRoutesByTo {
   '/help-center': typeof AuthenticatedHelpCenterIndexRoute
   '/order-stats': typeof AuthenticatedOrderStatsIndexRoute
   '/orders': typeof AuthenticatedOrdersIndexRoute
+  '/pickup': typeof AuthenticatedPickupIndexRoute
   '/products': typeof AuthenticatedProductsIndexRoute
   '/reports': typeof AuthenticatedReportsIndexRoute
   '/settings': typeof AuthenticatedSettingsIndexRoute
@@ -358,6 +367,7 @@ export interface FileRoutesById {
   '/_authenticated/help-center/': typeof AuthenticatedHelpCenterIndexRoute
   '/_authenticated/order-stats/': typeof AuthenticatedOrderStatsIndexRoute
   '/_authenticated/orders/': typeof AuthenticatedOrdersIndexRoute
+  '/_authenticated/pickup/': typeof AuthenticatedPickupIndexRoute
   '/_authenticated/products/': typeof AuthenticatedProductsIndexRoute
   '/_authenticated/reports/': typeof AuthenticatedReportsIndexRoute
   '/_authenticated/settings/': typeof AuthenticatedSettingsIndexRoute
@@ -398,6 +408,7 @@ export interface FileRouteTypes {
     | '/help-center/'
     | '/order-stats/'
     | '/orders/'
+    | '/pickup/'
     | '/products/'
     | '/reports/'
     | '/settings/'
@@ -435,6 +446,7 @@ export interface FileRouteTypes {
     | '/help-center'
     | '/order-stats'
     | '/orders'
+    | '/pickup'
     | '/products'
     | '/reports'
     | '/settings'
@@ -474,6 +486,7 @@ export interface FileRouteTypes {
     | '/_authenticated/help-center/'
     | '/_authenticated/order-stats/'
     | '/_authenticated/orders/'
+    | '/_authenticated/pickup/'
     | '/_authenticated/products/'
     | '/_authenticated/reports/'
     | '/_authenticated/settings/'
@@ -639,6 +652,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof AuthenticatedProductsIndexRouteImport
       parentRoute: typeof AuthenticatedRouteRoute
     }
+    '/_authenticated/pickup/': {
+      id: '/_authenticated/pickup/'
+      path: '/pickup'
+      fullPath: '/pickup/'
+      preLoaderRoute: typeof AuthenticatedPickupIndexRouteImport
+      parentRoute: typeof AuthenticatedRouteRoute
+    }
     '/_authenticated/orders/': {
       id: '/_authenticated/orders/'
       path: '/orders'
@@ -802,6 +822,7 @@ interface AuthenticatedRouteRouteChildren {
   AuthenticatedHelpCenterIndexRoute: typeof AuthenticatedHelpCenterIndexRoute
   AuthenticatedOrderStatsIndexRoute: typeof AuthenticatedOrderStatsIndexRoute
   AuthenticatedOrdersIndexRoute: typeof AuthenticatedOrdersIndexRoute
+  AuthenticatedPickupIndexRoute: typeof AuthenticatedPickupIndexRoute
   AuthenticatedProductsIndexRoute: typeof AuthenticatedProductsIndexRoute
   AuthenticatedReportsIndexRoute: typeof AuthenticatedReportsIndexRoute
   AuthenticatedShipmentsIndexRoute: typeof AuthenticatedShipmentsIndexRoute
@@ -824,6 +845,7 @@ const AuthenticatedRouteRouteChildren: AuthenticatedRouteRouteChildren = {
   AuthenticatedHelpCenterIndexRoute: AuthenticatedHelpCenterIndexRoute,
   AuthenticatedOrderStatsIndexRoute: AuthenticatedOrderStatsIndexRoute,
   AuthenticatedOrdersIndexRoute: AuthenticatedOrdersIndexRoute,
+  AuthenticatedPickupIndexRoute: AuthenticatedPickupIndexRoute,
   AuthenticatedProductsIndexRoute: AuthenticatedProductsIndexRoute,
   AuthenticatedReportsIndexRoute: AuthenticatedReportsIndexRoute,
   AuthenticatedShipmentsIndexRoute: AuthenticatedShipmentsIndexRoute,

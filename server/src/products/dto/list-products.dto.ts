@@ -22,6 +22,13 @@ export class ListProductsDto {
   @IsString()
   material?: string;
 
+  /** 按档口过滤（档口自提录入时只列该档口的款式） */
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  stallId?: number;
+
   @IsOptional()
   @Type(() => Number)
   @IsInt()

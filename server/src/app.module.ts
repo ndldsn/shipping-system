@@ -6,6 +6,7 @@ import { BaseModule } from './base/base.module.js';
 import { CustomersModule } from './customers/customers.module.js';
 import { DashboardModule } from './dashboard/dashboard.module.js';
 import { OrdersModule } from './orders/orders.module.js';
+import { PickupModule } from './pickup/pickup.module.js';
 import { PrismaModule } from './prisma/prisma.module.js';
 import { ProductsModule } from './products/products.module.js';
 import { ReportsModule } from './reports/reports.module.js';
@@ -30,6 +31,7 @@ import { UploadsModule } from './uploads/uploads.module.js';
     ReportsModule,
     UploadsModule,
     SystemModule,
+    PickupModule,
   ],
 })
 export class AppModule {}

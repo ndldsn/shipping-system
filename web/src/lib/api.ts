@@ -641,7 +641,7 @@ export interface Product {
   colorList: string | null
   sizeList: string | null
   stallId: number | null
-  stall: { id: number; name: string } | null
+  stall: { id: number; name: string; address?: string | null } | null
   status: string
   remark: string | null
   updatedAt: string
@@ -666,6 +666,11 @@ export interface CreateProductPayload {
 export async function fetchProducts(params: {
   q?: string
   status?: string
+  sourcePlace?: string
+  category?: string
+  material?: string
+  /** 按档口过滤 */
+  stallId?: number
   page?: number
   pageSize?: number
 }) {
@@ -1005,6 +1010,93 @@ export async function restoreDatabase(file: File) {
     '/system/restore',
     form,
     { headers: { 'Content-Type': 'multipart/form-data' }, timeout: 60000 }
+  )
+  return data
+}
+
+// ---------- 档口自提（纯手工录入，与订单解耦） ----------
+
+export interface PickupRecord {
+  id: number
+  stall: string | null
+  style: string | null
+  size: string | null
+  color: string | null
+  quantity: number | null
+  picked: boolean
+  /** 已提件数（部分已提：0 ~ quantity） */
+  pickedQty: number
+  /** 待提件数（无数量时为 null，按 picked 判断） */
+  remainingQty: number | null
+  /** 部分已提：有数量且 0 < pickedQty < quantity */
+  partial: boolean
+  remark: string | null
+  address: string | null
+  address2: string | null
+  createdAt: string
+}
+
+export type PickupRecordInput = Partial<Omit<PickupRecord, 'id' | 'createdAt'>>
+
+/** 列出档口自提记录（dateFrom/dateTo 按录入时间过滤，YYYY-MM-DD） */
+export async function fetchPickupRecords(params?: {
+  dateFrom?: string
+  dateTo?: string
+}) {
+  const { data } = await api.get<PickupRecord[]>('/pickup/records', {
+    params: {
+      dateFrom: params?.dateFrom || undefined,
+      dateTo: params?.dateTo || undefined,
+    },
+  })
+  return data
+}
+
+/** 新建档口自提记录 */
+export async function createPickupRecord(input: PickupRecordInput) {
+  const { data } = await api.post<PickupRecord>('/pickup/records', input)
+  return data
+}
+
+/** 批量新建档口自提记录（多款式一次录入） */
+export async function createPickupRecordsBatch(items: PickupRecordInput[]) {
+  const { data } = await api.post<PickupRecord[]>('/pickup/records/batch', {
+    items,
+  })
+  return data
+}
+
+/** 批量标记已提 / 未提（同档口多款一键全选） */
+export async function markPickupRecordsBatch(ids: number[], picked: boolean) {
+  const { data } = await api.post<{ updated: number; items: PickupRecord[] }>(
+    '/pickup/records/picked-batch',
+    { ids, picked }
+  )
+  return data
+}
+
+/** 标记某条记录已提 / 取消（整条） */
+export async function markPickupRecord(id: number, picked: boolean) {
+  const { data } = await api.post<PickupRecord>(
+    `/pickup/records/${id}/picked`,
+    { picked }
+  )
+  return data
+}
+
+/** 设置已提件数（多件款部分已提，0 ~ quantity） */
+export async function markPickupRecordQty(id: number, pickedQty: number) {
+  const { data } = await api.post<PickupRecord>(
+    `/pickup/records/${id}/picked-qty`,
+    { pickedQty }
+  )
+  return data
+}
+
+/** 删除某条记录 */
+export async function deletePickupRecord(id: number) {
+  const { data } = await api.delete<{ id: number; deleted: boolean }>(
+    `/pickup/records/${id}`
   )
   return data
 }

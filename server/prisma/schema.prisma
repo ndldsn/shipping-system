@@ -152,6 +152,8 @@ model SalesOrderItem {
   /// 该款缺货退款结清：不再到货/质检/发货
   refundedAt    DateTime?
   refundAmount  Float?
+  /// 档口自提：该款已从档口提回（null = 未提）
+  pickedUpAt    DateTime?
   createdAt     DateTime      @default(now())
   /// 该款式到货质检记录（一款一条）
   receivingQcs  ReceivingQc[]
@@ -344,4 +346,31 @@ model Setting {
   key       String   @unique
   value     String
   updatedAt DateTime @updatedAt
+}
+
+/// 档口自提记录：纯手工录入，与订单/款式档案完全解耦，各字段均可留空
+model PickupRecord {
+  id        Int      @id @default(autoincrement())
+  /// 档口（手工填）
+  stall     String   @default("")
+  /// 款式（手工填）
+  style     String   @default("")
+  /// 尺码
+  size      String   @default("")
+  /// 颜色
+  color     String   @default("")
+  /// 数量
+  quantity  Int?
+  /// 是否已提（无数量时手动勾选；有数量时由 pickedQty 推导）
+  picked    Boolean  @default(false)
+  /// 已提件数（部分已提：0 ~ quantity）
+  pickedQty Int      @default(0)
+  /// 备注
+  remark    String   @default("")
+  /// 地址（手工填）
+  address   String   @default("")
+  /// 第二地址（手工填，如同一款的另一处存放/提货位置）
+  address2  String   @default("")
+  /// 录入时间（作为时间筛选维度）
+  createdAt DateTime @default(now())
 }

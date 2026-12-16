@@ -323,7 +323,7 @@ export class SystemController {
       },
     }),
   )
-  restore(@UploadedFile() file?: Express.Multer.File) {
+  async restore(@UploadedFile() file?: Express.Multer.File) {
     if (!file) throw new BadRequestException('未收到文件');
     // 校验 SQLite 文件头：前 16 字节应为 "SQLite format 3\0"
     const header = file.buffer.subarray(0, 16).toString('utf8');
@@ -336,9 +336,12 @@ export class SystemController {
       copyFileSync(dbPath, `${dbPath}.bak`);
     }
     writeFileSync(dbPath, file.buffer);
+    // 恢复的备份可能来自旧版本（缺表或缺列），立即自愈关键表结构，
+    // 避免恢复后 pickup 等模块报 P2021 500，无需手动重启。
+    await this.prisma.ensureSchema();
     return {
       restored: true,
-      note: '数据库已恢复，请重启 server 容器使新库完全生效',
+      note: '数据库已恢复，表结构已自动同步',
     };
   }
 

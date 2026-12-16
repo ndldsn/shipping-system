@@ -31,6 +31,7 @@ import {
   type Customer,
   type Product,
 } from '@/lib/api'
+import { parseAddress } from './address-parse'
 import { matchFilterKey, resolveMatchView } from './matched-products'
 import { resolvePickedProductAttrs, resolveProductAttrOptions } from './order-attr'
 import { calcQuoteAmount } from './order-quote'
@@ -71,91 +72,6 @@ const formSchema = z.object({
   customerRemark: z.string().optional(),
   confirmScreenshot: z.string().optional(),
 })
-
-/** 是否像人名：1-4 字中文/字母，且不像地址楼盘词 */
-function isLikelyName(s: string): boolean {
-  if (!s || s.length < 1 || s.length > 4) return false
-  if (!/^[一-龥A-Za-z]+$/.test(s)) return false
-  if (
-    /幢|号|室|单元|楼层|栋|路|街|巷|小区|大厦|广场|花园|公寓|别墅|大楼|大院|新村|名邸|公馆|大道|大街|华都|华城|华府|华庭|豪园|雅苑|佳苑|名苑|花苑|花城|水岸|半岛|港湾|中心|国际/.test(
-      s,
-    )
-  ) {
-    return false
-  }
-  // 4 字且以楼盘常见字结尾 → 多半是楼盘名
-  if (s.length === 4 && /[都城府湾园庄邸阁轩苑居寓村坊台堡堂庐舍]$/.test(s)) return false
-  return true
-}
-
-/** 粘贴地址自动识别：姓名 / 手机号 / 省市区 / 详细地址 */
-function parseAddress(raw: string) {
-  // 归一化：分隔符→空格，压缩空白（含换行）
-  const text = raw
-    .replace(/[，,；;、\n\r\t]/g, ' ')
-    .replace(/\s+/g, ' ')
-    .trim()
-
-  // 1. 手机号（允许内部空格/横线，如 158 6165 2126）
-  const phoneM = text.match(/1[3-9](?:[\s-]?\d){9}/)
-  let phone = ''
-  let before = text
-  let after = ''
-  if (phoneM) {
-    phone = phoneM[0].replace(/[\s-]/g, '')
-    before = text.slice(0, phoneM.index).replace(/[\s-]+$/, '')
-    after = text.slice(phoneM.index! + phoneM[0].length).replace(/^[\s-]+/, '')
-  }
-
-  // 2. 姓名：优先紧挨手机号（前/后），其次整段开头
-  let name = ''
-  // 2a. 手机号前的 1-4 字（如「…天朝华都21幢504 吴158…」取「吴」）
-  const nb = before.match(/([一-龥A-Za-z]{1,4})$/)
-  if (nb && isLikelyName(nb[1])) {
-    name = nb[1]
-    before = before.slice(0, before.length - name.length).replace(/[\s-]+$/, '')
-  }
-  // 2b. 手机号后的 1-4 字
-  if (!name && after) {
-    const na = after.match(/^([一-龥A-Za-z]{1,4})/)
-    if (na && isLikelyName(na[1])) {
-      name = na[1]
-      after = after.slice(name.length).replace(/^[\s-]+/, '')
-    }
-  }
-  // 2c. 整段开头（如「张三 江苏省…」），仅取 2-3 字常见姓名长度
-  if (!name) {
-    const ns = before.match(/^([一-龥A-Za-z]{2,3})\s+/)
-    if (ns && isLikelyName(ns[1])) {
-      name = ns[1]
-      before = before.slice(name.length).trim()
-    }
-  }
-
-  // 3. 省 / 市 / 区县 + 详细地址
-  let rest = `${before} ${after}`.replace(/\s+/g, ' ').trim()
-
-  const provinceMatch = rest.match(/^(.*?省|.*?自治区|北京市|上海市|天津市|重庆市)/)
-  const province = provinceMatch?.[1] ?? ''
-  if (province) rest = rest.slice(province.length).trim()
-
-  const cityMatch = rest.match(/^(.*?市|.*?自治州|.*?地区)/)
-  const city = cityMatch?.[1] ?? ''
-  if (city) rest = rest.slice(city.length).trim()
-
-  const districtMatch = rest.match(/^(.*?区|.*?县|.*?市|.*?旗)/)
-  const district = districtMatch?.[1] ?? ''
-  if (district) rest = rest.slice(district.length).trim()
-
-  return {
-    receiverName: name,
-    receiverPhone: phone,
-    province,
-    city,
-    district,
-    address: rest || text,
-  }
-}
 
 function PickerDropdown<T extends { id: number }>({
   items,

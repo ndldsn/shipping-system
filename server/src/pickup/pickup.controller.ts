@@ -14,6 +14,7 @@ import { IsBoolean, IsInt, IsOptional, Max, Min } from 'class-validator';
 import { JwtAuthGuard } from '../auth/jwt-auth.guard.js';
 import { CreatePickupRecordDto } from './dto/create-pickup-record.dto.js';
 import { CreatePickupRecordsBatchDto } from './dto/create-pickup-records-batch.dto.js';
+import { DeletePickupBatchDto } from './dto/delete-pickup-batch.dto.js';
 import { ListPickupRecordDto } from './dto/list-pickup-record.dto.js';
 import { MarkPickupBatchDto } from './dto/mark-pickup-batch.dto.js';
 import { PickupService } from './pickup.service.js';
@@ -78,6 +79,12 @@ export class PickupController {
     @Body() dto: MarkPickupQtyDto,
   ) {
     return this.pickup.updatePickedQty(id, dto.pickedQty);
+  }
+
+  /** 批量删除（收起的档口组一键删除组内全部记录） */
+  @Post('records/delete-batch')
+  deleteBatch(@Body() dto: DeletePickupBatchDto) {
+    return this.pickup.removeMany(dto.ids);
   }
 
   /** 删除记录 */

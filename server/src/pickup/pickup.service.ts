@@ -149,6 +149,14 @@ export class PickupService {
     return { id, deleted: true };
   }
 
+  /** 批量删除（收起的档口组一次性删除组内全部记录） */
+  async removeMany(ids: number[]) {
+    const res = await this.prisma.pickupRecord.deleteMany({
+      where: { id: { in: ids } },
+    });
+    return { deleted: res.count };
+  }
+
   /** 统一输出：空串字段转 null，方便前端「未填」展示 */
   private serialize(r: {
     id: number;

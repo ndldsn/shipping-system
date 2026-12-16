@@ -1,7 +1,6 @@
-import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Fragment, useState, type FormEvent } from 'react'
 import { format } from 'date-fns'
-import { toast } from 'sonner'
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   ChevronDown,
   ChevronRight,
@@ -13,9 +12,26 @@ import {
   Store,
   Trash2,
 } from 'lucide-react'
-import { Button } from '@/components/ui/button'
+import { toast } from 'sonner'
+import {
+  createPickupRecord,
+  createPickupRecordsBatch,
+  deletePickupRecord,
+  deletePickupRecordsBatch,
+  fetchPickupRecords,
+  fetchProducts,
+  fetchStalls,
+  markPickupRecord,
+  markPickupRecordQty,
+  markPickupRecordsBatch,
+  type PickupRecord,
+  type Product,
+  type Stall,
+} from '@/lib/api'
 import { Badge } from '@/components/ui/badge'
-import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover'
+import { Button } from '@/components/ui/button'
+import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
+import { Checkbox } from '@/components/ui/checkbox'
 import {
   Command,
   CommandEmpty,
@@ -24,15 +40,13 @@ import {
   CommandItem,
   CommandList,
 } from '@/components/ui/command'
-import {
-  Card,
-  CardContent,
-  CardHeader,
-  CardTitle,
-} from '@/components/ui/card'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
-import { Checkbox } from '@/components/ui/checkbox'
+import {
+  Popover,
+  PopoverContent,
+  PopoverTrigger,
+} from '@/components/ui/popover'
 import {
   Table,
   TableBody,
@@ -47,22 +61,13 @@ import {
   usePresetRanges,
   type DayRange,
 } from '@/components/common/date-range-filter'
-import {
-  createPickupRecord,
-  createPickupRecordsBatch,
-  deletePickupRecord,
-  fetchPickupRecords,
-  fetchProducts,
-  fetchStalls,
-  markPickupRecord,
-  markPickupRecordQty,
-  markPickupRecordsBatch,
-  type PickupRecord,
-  type Product,
-  type Stall,
-} from '@/lib/api'
 
 const fmtTime = (iso: string) => format(new Date(iso), 'yyyy-MM-dd HH:mm')
+
+/** 款式留空但填了多件数量时，单张卡片最多展开多少件（防止一次录入过多） */
+const MAX_EXPAND_PIECES = 100
+/** 后端批量新建接口单次上限（CreatePickupRecordsBatchDto） */
+const BATCH_CREATE_SIZE = 100
 
 /** 逗号分隔的选项串 → 数组（去空、去重） */
 const splitOptions = (v: string | null | undefined) =>
@@ -103,6 +108,16 @@ const emptyDraft = (): StyleDraft => ({
   sizeOptions: [],
 })
 
+/**
+ * 一张卡片最终生成几条记录：
+ * 款式留空（只知道数量）且数量 > 1 时按件展开，每件是独立可勾选的记录；
+ * 其余情况仍是原样一条（有款式的多件款沿用「已提件数」步进器）。
+ */
+const pieceCount = (d: StyleDraft) => {
+  const q = Math.floor(Number(d.quantity.trim()))
+  return d.style.trim() === '' && Number.isFinite(q) && q > 1 ? q : 1
+}
+
 export function PickupPage() {
   const qc = useQueryClient()
   const presets = usePresetRanges()
@@ -123,8 +138,9 @@ export function PickupPage() {
   // 记录列表里按档口分组展开的 key
   const [openGroups, setOpenGroups] = useState<Set<string>>(new Set())
 
-  // 行内二次确认删除
+  // 行内二次确认删除（单条按记录 id，整组按组 key）
   const [confirmDel, setConfirmDel] = useState<number | null>(null)
+  const [confirmDelGroup, setConfirmDelGroup] = useState<string | null>(null)
 
   const { data, isLoading, isFetching } = useQuery({
     queryKey: ['pickup-records', range?.from, range?.to],
@@ -241,16 +257,26 @@ export function PickupPage() {
 
   const createMutation = useMutation({
     mutationFn: async (items: Parameters<typeof createPickupRecord>[0][]) => {
-      // 单款走单条接口，多款走批量接口（同一事务）
+      // 单款走单条接口，多款走批量接口（同一事务）；超上限则分批提交
       if (items.length === 1) {
         const one = await createPickupRecord(items[0])
         return [one]
       }
-      return createPickupRecordsBatch(items)
+      const rows = []
+      for (let i = 0; i < items.length; i += BATCH_CREATE_SIZE) {
+        rows.push(
+          ...(await createPickupRecordsBatch(
+            items.slice(i, i + BATCH_CREATE_SIZE)
+          ))
+        )
+      }
+      return rows
     },
     onSuccess: (rows) => {
       toast.success(
-        rows.length > 1 ? `已添加 ${rows.length} 条自提记录` : '已添加档口自提记录'
+        rows.length > 1
+          ? `已添加 ${rows.length} 条自提记录`
+          : '已添加档口自提记录'
       )
       setStall('')
       setStallId(null)
@@ -284,8 +310,8 @@ export function PickupPage() {
     onSuccess: (res, vars) => {
       toast.success(
         vars.picked
-          ? `已把 ${res.updated} 款全部标记为已提`
-          : `已把 ${res.updated} 款全部撤销已提`
+          ? `已把 ${res.updated} 条全部标记为已提`
+          : `已把 ${res.updated} 条全部撤销已提`
       )
       qc.invalidateQueries({ queryKey: ['pickup-records'] })
     },
@@ -297,6 +323,17 @@ export function PickupPage() {
     onSuccess: () => {
       toast.success('已删除该记录')
       setConfirmDel(null)
+      qc.invalidateQueries({ queryKey: ['pickup-records'] })
+    },
+    onError: (e: Error) => toast.error(e.message),
+  })
+
+  // 整组删除（同档口多款收起时一键删掉组内全部）
+  const deleteGroupMutation = useMutation({
+    mutationFn: deletePickupRecordsBatch,
+    onSuccess: (res) => {
+      toast.success(`已删除 ${res.deleted} 条记录`)
+      setConfirmDelGroup(null)
       qc.invalidateQueries({ queryKey: ['pickup-records'] })
     },
     onError: (e: Error) => toast.error(e.message),
@@ -319,6 +356,12 @@ export function PickupPage() {
         toast.error(`第 ${i + 1} 个款式的数量需为非负整数`)
         return
       }
+      if (pieceCount(d) > MAX_EXPAND_PIECES) {
+        toast.error(
+          `第 ${i + 1} 个款式未填款式名，最多展开 ${MAX_EXPAND_PIECES} 件`
+        )
+        return
+      }
     }
 
     const toQty = (v: string) =>
@@ -335,17 +378,27 @@ export function PickupPage() {
               picked: false,
             },
           ]
-        : filled.map((d) => ({
-            stall: stall.trim() || undefined,
-            style: d.style.trim() || undefined,
-            color: d.color.trim() || undefined,
-            size: d.size.trim() || undefined,
-            quantity: toQty(d.quantity),
-            remark: d.remark.trim() || undefined,
-            address: address.trim() || undefined,
-            address2: address2.trim() || undefined,
-            picked: false,
-          }))
+        : filled.flatMap((d) => {
+            const qty = toQty(d.quantity)
+            const pieces = pieceCount(d)
+            // 款式留空 + 多件数量：按件展开为多条独立记录，每件可单独勾选已提
+            return Array.from({ length: pieces }, (_, i) => ({
+              stall: stall.trim() || undefined,
+              style: d.style.trim() || undefined,
+              color: d.color.trim() || undefined,
+              size: d.size.trim() || undefined,
+              quantity: pieces > 1 ? 1 : qty,
+              remark:
+                pieces > 1
+                  ? [d.remark.trim(), `第 ${i + 1} 件`]
+                      .filter(Boolean)
+                      .join(' · ')
+                  : d.remark.trim() || undefined,
+              address: address.trim() || undefined,
+              address2: address2.trim() || undefined,
+              picked: false,
+            }))
+          })
 
     createMutation.mutate(rows)
   }
@@ -359,6 +412,10 @@ export function PickupPage() {
   const remainingQtyTotal = totalQty - pickedQtyTotal
 
   const filledCount = drafts.filter(isDraftDirty).length
+  // 实际写入的记录条数：未知款式 + 多件数量会展开
+  const expandedCount = drafts
+    .filter(isDraftDirty)
+    .reduce((n, d) => n + pieceCount(d), 0)
 
   /**
    * 记录按「档口 + 地址」分组：同一次去同一档口提的多个款会被归到一组，
@@ -400,7 +457,8 @@ export function PickupPage() {
         <div>
           <h1 className='text-xl font-medium'>档口自提</h1>
           <p className='text-sm text-muted-foreground'>
-            档口与地址可从「档口管理」导入，款式可从「商品款式」导入并自动带出颜色 / 尺码。
+            档口与地址可从「档口管理」导入，款式可从「商品款式」导入并自动带出颜色
+            / 尺码。
             {range ? ` · ${formatRangeLabel(range)}` : ' · 全部时间'}
           </p>
         </div>
@@ -464,6 +522,7 @@ export function PickupPage() {
             <Badge variant='secondary' className='text-[10px]'>
               {drafts.length} 张卡片
               {filledCount > 0 && ` · ${filledCount} 个已填写`}
+              {expandedCount > filledCount && ` · 展开 ${expandedCount} 件`}
             </Badge>
           </div>
           <div className='flex items-center gap-2'>
@@ -475,15 +534,9 @@ export function PickupPage() {
             >
               <Plus className='size-4' /> 添加款式
             </Button>
-            <Button
-              type='submit'
-              size='sm'
-              disabled={createMutation.isPending}
-            >
+            <Button type='submit' size='sm' disabled={createMutation.isPending}>
               <Package className='size-4' />
-              {filledCount > 1
-                ? `保存 ${filledCount} 条记录`
-                : '添加记录'}
+              {expandedCount > 1 ? `保存 ${expandedCount} 条记录` : '添加记录'}
             </Button>
           </div>
         </div>
@@ -505,7 +558,9 @@ export function PickupPage() {
         </div>
 
         <p className='text-xs text-muted-foreground'>
-          所有字段均非必填；留空的卡片不会被保存。款式留空时可只保存档口信息。
+          所有字段均非必填；留空的卡片不会被保存。款式留空时可只保存档口信息；
+          款式留空但填了多件数量时，会按数量展开成多件独立记录（如填 6 展开 6
+          件），可逐件勾选已提。
         </p>
       </form>
 
@@ -601,13 +656,17 @@ export function PickupPage() {
                     )
                     // 组内全部提完 / 还有待提
                     const allPicked = g.records.every((r) => r.picked)
+                    // 全是未知款式的散件时按「件」计量，否则按「款」
+                    const groupUnit = g.records.some((r) => r.style)
+                      ? '款'
+                      : '件'
                     const batchPending = markBatchMutation.isPending
                     return (
                       <Fragment key={g.key}>
                         <TableRow
                           className={`cursor-pointer ${
                             open ? 'bg-muted/50 hover:bg-muted/50' : ''
-                          }`}
+                          } ${allPicked ? 'opacity-60' : ''}`}
                           onClick={() =>
                             setOpenGroups((prev) => {
                               const next = new Set(prev)
@@ -635,14 +694,14 @@ export function PickupPage() {
                                     picked: !!v,
                                   })
                                 }
-                                aria-label={`全选 ${g.stall ?? '未填档口'} 的全部款式`}
+                                aria-label={`全选 ${g.stall ?? '未填档口'} 的全部${groupUnit}`}
                                 title={
                                   allPicked
                                     ? '全部撤销已提'
-                                    : `一键把 ${g.records.length} 款全部标记已提`
+                                    : `一键把 ${g.records.length} ${groupUnit}全部标记已提`
                                 }
                               />
-                              <span className='text-[10px] tabular-nums text-muted-foreground'>
+                              <span className='text-[10px] text-muted-foreground tabular-nums'>
                                 {groupPicked}/{groupQty || '—'}
                               </span>
                             </span>
@@ -664,8 +723,11 @@ export function PickupPage() {
                                   未填档口
                                 </span>
                               )}
-                              <Badge variant='secondary' className='text-[10px]'>
-                                {g.records.length} 款
+                              <Badge
+                                variant='secondary'
+                                className='text-[10px]'
+                              >
+                                {g.records.length} {groupUnit}
                               </Badge>
                             </span>
                           </TableCell>
@@ -680,13 +742,53 @@ export function PickupPage() {
                           <TableCell>
                             <AddressCell value={g.address2} />
                           </TableCell>
-                          <TableCell className='whitespace-nowrap text-xs text-muted-foreground'>
+                          <TableCell className='text-xs whitespace-nowrap text-muted-foreground'>
                             {fmtTime(
                               g.records[g.records.length - 1]?.createdAt ?? ''
                             )}
                           </TableCell>
                           <TableCell />
-                          <TableCell />
+                          <TableCell
+                            className='text-right'
+                            onClick={(e) => e.stopPropagation()}
+                          >
+                            {confirmDelGroup === g.key ? (
+                              <span className='inline-flex items-center gap-1'>
+                                <Button
+                                  size='sm'
+                                  variant='destructive'
+                                  className='h-7 text-xs'
+                                  disabled={deleteGroupMutation.isPending}
+                                  onClick={() =>
+                                    deleteGroupMutation.mutate(
+                                      g.records.map((r) => r.id)
+                                    )
+                                  }
+                                  title={`确认删除该档口的 ${g.records.length} 条记录`}
+                                >
+                                  确认删除
+                                </Button>
+                                <Button
+                                  size='sm'
+                                  variant='ghost'
+                                  className='h-7 text-xs'
+                                  onClick={() => setConfirmDelGroup(null)}
+                                >
+                                  取消
+                                </Button>
+                              </span>
+                            ) : (
+                              <Button
+                                size='sm'
+                                variant='ghost'
+                                className='h-7 w-7 p-0 text-muted-foreground'
+                                onClick={() => setConfirmDelGroup(g.key)}
+                                title={`删除该档口的 ${g.records.length} 条记录`}
+                              >
+                                <Trash2 className='size-4' />
+                              </Button>
+                            )}
+                          </TableCell>
                         </TableRow>
                         {open &&
                           g.records.map((r) => (
@@ -928,7 +1030,9 @@ function ProductPicker({
           size='sm'
           className='h-9 shrink-0 px-2'
           title={
-            scoped ? '从本档口商品款式导入' : '从商品款式导入（先选档口可缩小范围）'
+            scoped
+              ? '从本档口商品款式导入'
+              : '从商品款式导入（先选档口可缩小范围）'
           }
         >
           <Package className='size-4' />
@@ -1025,9 +1129,7 @@ function StallPicker({
           <CommandInput placeholder='搜索档口名 / 地址…' />
           <CommandList>
             <CommandEmpty>
-              {stalls.length === 0
-                ? '档口管理里还没有档口'
-                : '没有匹配的档口'}
+              {stalls.length === 0 ? '档口管理里还没有档口' : '没有匹配的档口'}
             </CommandEmpty>
             <CommandGroup heading={`档口管理（${stalls.length}）`}>
               {stalls.map((s) => (
@@ -1199,7 +1301,7 @@ function PickupRow({
       <TableCell>
         <AddressCell value={r.address2} />
       </TableCell>
-      <TableCell className='whitespace-nowrap text-xs text-muted-foreground'>
+      <TableCell className='text-xs whitespace-nowrap text-muted-foreground'>
         {fmtTime(r.createdAt)}
       </TableCell>
       <TableCell className='max-w-[180px] text-xs text-muted-foreground'>

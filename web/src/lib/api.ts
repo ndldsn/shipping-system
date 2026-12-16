@@ -183,7 +183,6 @@ export async function fetchOrders(params: {
   return data
 }
 
-
 // ---------- 订单统计 ----------
 
 export type OrderStatsGroup = 'day' | 'product' | 'customer' | 'stall'
@@ -996,9 +995,14 @@ export interface ImportResult {
 }
 
 /** 导入 CSV：前端读文件为文本，交给后端解析入库 */
-export async function importCsv(kind: 'orders' | 'products' | 'customers', file: File) {
+export async function importCsv(
+  kind: 'orders' | 'products' | 'customers',
+  file: File
+) {
   const csv = await file.text()
-  const { data } = await api.post<ImportResult>(`/system/import/${kind}`, { csv })
+  const { data } = await api.post<ImportResult>(`/system/import/${kind}`, {
+    csv,
+  })
   return data
 }
 
@@ -1097,6 +1101,15 @@ export async function markPickupRecordQty(id: number, pickedQty: number) {
 export async function deletePickupRecord(id: number) {
   const { data } = await api.delete<{ id: number; deleted: boolean }>(
     `/pickup/records/${id}`
+  )
+  return data
+}
+
+/** 批量删除记录（收起的档口组一键删除） */
+export async function deletePickupRecordsBatch(ids: number[]) {
+  const { data } = await api.post<{ deleted: number }>(
+    '/pickup/records/delete-batch',
+    { ids }
   )
   return data
 }

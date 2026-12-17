@@ -122,7 +122,7 @@ export function PickupPage() {
   const qc = useQueryClient()
   const presets = usePresetRanges()
   const [range, setRange] = useState<DayRange | null>(
-    presets.find((p) => p.key === 'last7')?.range ?? null
+    presets.find((p) => p.key === 'today')?.range ?? null
   )
 
   // 整批共享的档口 / 地址（一次去同一档口提多个款）
@@ -420,7 +420,8 @@ export function PickupPage() {
   /**
    * 记录按「档口 + 地址」分组：同一次去同一档口提的多个款会被归到一组，
    * 列表里用展开行汇总，避免多条记录刷屏。
-   * 组内顺序保持原列表顺序（createdAt desc）。
+   * 组间按档口地址序号升序（数字分段自然排序，如 西-1-3-9 在 西-1-3-40 前），
+   * 无地址的组排在最后；组内顺序保持原列表顺序（createdAt desc）。
    */
   const groups = (() => {
     const map = new Map<
@@ -448,7 +449,20 @@ export function PickupPage() {
         })
       }
     }
-    return Array.from(map.values())
+    // 地址含数字分段（如 西-1-3-40）：numeric 让 9 < 40，避免字符串序把 40 排在 9 前
+    return Array.from(map.values()).sort((a, b) => {
+      const addrA = a.address ?? ''
+      const addrB = b.address ?? ''
+      if (!addrA && !addrB) {
+        return (a.stall ?? '').localeCompare(b.stall ?? '', 'zh-CN')
+      }
+      if (!addrA) return 1
+      if (!addrB) return -1
+      return (
+        addrA.localeCompare(addrB, 'zh-CN', { numeric: true }) ||
+        (a.stall ?? '').localeCompare(b.stall ?? '', 'zh-CN')
+      )
+    })
   })()
 
   return (

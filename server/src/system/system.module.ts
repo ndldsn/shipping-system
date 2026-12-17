@@ -59,11 +59,19 @@ class UpdateSettingsDto {
   revisitDays?: number;
 }
 
-/** 从 DATABASE_URL 解析 SQLite 文件真实路径，兼容相对 ./dev.db 与绝对 /data/dev.db */
+/**
+ * 从 DATABASE_URL 解析 SQLite 文件真实路径，兼容相对 ./dev.db 与绝对 /data/dev.db。
+ * 关键：相对路径必须以 schema.prisma 所在目录（<cwd>/prisma）为基准，与 Prisma
+ * 客户端解析 file:./dev.db 的规则一致。否则备份/恢复会写到另一个文件，
+ * 导致「导入了备份但页面数据没变」。
+ */
 function resolveDbPath(config: ConfigService): string {
   const raw = config.get<string>('DATABASE_URL') || 'file:./dev.db';
   const url = raw.startsWith('file:') ? raw.slice(5) : raw;
-  return isAbsolute(url) ? url : resolve(process.cwd(), url);
+  if (isAbsolute(url)) return url;
+  // Prisma 把相对路径按 schema 目录解析；源码/开发时 schema 在 <cwd>/prisma
+  const prismaDir = join(process.cwd(), 'prisma');
+  return resolve(prismaDir, url);
 }
 
 function csvEscape(v: unknown): string {

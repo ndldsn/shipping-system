@@ -162,16 +162,16 @@ export function ProductsPage() {
     mutationFn: () => {
       const payload: CreateProductPayload = {
         name: form.name.trim(),
-        sourcePlace: form.sourcePlace.trim() || undefined,
-        category: form.category.trim() || undefined,
-        material: form.material.trim() || undefined,
-        searchKeys: form.searchKeys.trim() || undefined,
+        sourcePlace: form.sourcePlace.trim() || null,
+        category: form.category.trim() || null,
+        material: form.material.trim() || null,
+        searchKeys: form.searchKeys.trim() || null,
         costPrice: form.costPrice ? Number(form.costPrice) : 0,
         dropshipPrice: form.dropshipPrice ? Number(form.dropshipPrice) : 0,
-        colorList: form.colorList.trim() || undefined,
-        sizeList: form.sizeList.trim() || undefined,
-        stallId: form.stallId ? Number(form.stallId) : undefined,
-        remark: form.remark.trim() || undefined,
+        colorList: form.colorList.trim() || null,
+        sizeList: form.sizeList.trim() || null,
+        stallId: form.stallId ? Number(form.stallId) : null,
+        remark: form.remark.trim() || null,
       }
       return editFor ? updateProduct(editFor.id, payload) : createProduct(payload)
     },

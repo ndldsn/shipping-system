@@ -78,7 +78,7 @@ export function OrderDetailPage() {
         city: editForm.city,
         district: editForm.district,
         address: editForm.address,
-        buyerNote: editForm.buyerNote || undefined,
+        buyerNote: editForm.buyerNote || null,
       }
       return updateOrder(
         id,

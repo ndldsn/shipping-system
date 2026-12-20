@@ -75,8 +75,8 @@ export function BaseDataPage() {
     mutationFn: () => {
       const payload = {
         name: form.name.trim(),
-        code: form.code.trim() || undefined,
-        hex: form.hex.trim() || undefined,
+        code: form.code.trim() || null,
+        hex: form.hex.trim() || null,
         sort: form.sort ? Number(form.sort) : 0,
       }
       return editFor ? updateBase(kind, editFor.id, payload) : createBase(kind, payload)

@@ -90,13 +90,13 @@ export function CustomersPage() {
     mutationFn: () => {
       const payload: CreateCustomerPayload = {
         name: form.name.trim(),
-        wechat: form.wechat.trim() || undefined,
-        phone: form.phone.trim() || undefined,
-        province: form.province.trim() || undefined,
-        city: form.city.trim() || undefined,
-        district: form.district.trim() || undefined,
-        address: form.address.trim() || undefined,
-        remark: form.remark.trim() || undefined,
+        wechat: form.wechat.trim() || null,
+        phone: form.phone.trim() || null,
+        province: form.province.trim() || null,
+        city: form.city.trim() || null,
+        district: form.district.trim() || null,
+        address: form.address.trim() || null,
+        remark: form.remark.trim() || null,
       }
       return editFor ? updateCustomer(editFor.id, payload) : createCustomer(payload)
     },

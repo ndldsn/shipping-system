@@ -68,11 +68,11 @@ export function StallsPage() {
     mutationFn: () => {
       const payload = {
         name: form.name.trim(),
-        contact: form.contact.trim() || undefined,
-        phone: form.phone.trim() || undefined,
-        wechat: form.wechat.trim() || undefined,
-        address: form.address.trim() || undefined,
-        remark: form.remark.trim() || undefined,
+        contact: form.contact.trim() || null,
+        phone: form.phone.trim() || null,
+        wechat: form.wechat.trim() || null,
+        address: form.address.trim() || null,
+        remark: form.remark.trim() || null,
       }
       return editFor ? updateStall(editFor.id, payload) : createStall(payload)
     },

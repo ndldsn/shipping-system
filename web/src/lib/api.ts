@@ -150,7 +150,7 @@ export interface CreateOrderPayload {
   district: string
   address: string
   customerRemark?: string
-  buyerNote?: string
+  buyerNote?: string | null
   confirmScreenshot?: string
   /** 多款明细：不传时按单款式下单 */
   items?: Array<{
@@ -306,8 +306,11 @@ export async function fetchStalls() {
 
 export async function createStall(payload: {
   name: string
-  contact?: string
-  wechat?: string
+  contact?: string | null
+  phone?: string | null
+  wechat?: string | null
+  address?: string | null
+  remark?: string | null
 }) {
   const { data } = await api.post<Stall>('/stalls', payload)
   return data
@@ -648,18 +651,18 @@ export interface Product {
 
 export interface CreateProductPayload {
   name: string
-  sourcePlace?: string
-  category?: string
-  material?: string
-  searchKeys?: string
+  sourcePlace?: string | null
+  category?: string | null
+  material?: string | null
+  searchKeys?: string | null
   costPrice?: number
   dropshipPrice?: number
   images?: string
-  colorList?: string
-  sizeList?: string
-  stallId?: number
+  colorList?: string | null
+  sizeList?: string | null
+  stallId?: number | null
   status?: string
-  remark?: string
+  remark?: string | null
 }
 
 export async function fetchProducts(params: {
@@ -738,13 +741,13 @@ export interface Customer {
 
 export interface CreateCustomerPayload {
   name: string
-  wechat?: string
-  phone?: string
-  province?: string
-  city?: string
-  district?: string
-  address?: string
-  remark?: string
+  wechat?: string | null
+  phone?: string | null
+  province?: string | null
+  city?: string | null
+  district?: string | null
+  address?: string | null
+  remark?: string | null
 }
 
 export async function fetchCustomers(params: { q?: string; page?: number }) {
@@ -866,11 +869,11 @@ export async function updateStall(
   id: number,
   payload: {
     name?: string
-    contact?: string
-    phone?: string
-    wechat?: string
-    address?: string
-    remark?: string
+    contact?: string | null
+    phone?: string | null
+    wechat?: string | null
+    address?: string | null
+    remark?: string | null
   }
 ) {
   const { data } = await api.patch<Stall>(`/stalls/${id}`, payload)
@@ -908,7 +911,7 @@ export async function fetchBase(kind: BaseKind) {
 
 export async function createBase(
   kind: BaseKind,
-  payload: { name: string; code?: string; hex?: string; sort?: number }
+  payload: { name: string; code?: string | null; hex?: string | null; sort?: number }
 ) {
   const { data } = await api.post<BaseItem>(`/base/${kind}`, payload)
   return data
@@ -919,8 +922,8 @@ export async function updateBase(
   id: number,
   payload: {
     name?: string
-    code?: string
-    hex?: string
+    code?: string | null
+    hex?: string | null
     sort?: number
     status?: string
   }

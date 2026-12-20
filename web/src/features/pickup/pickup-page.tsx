@@ -6,7 +6,6 @@ import {
   ChevronRight,
   Copy,
   MapPin,
-  Minus,
   Package,
   Plus,
   Store,
@@ -22,7 +21,6 @@ import {
   fetchProducts,
   fetchStalls,
   markPickupRecord,
-  markPickupRecordQty,
   markPickupRecordsBatch,
   type PickupRecord,
   type Product,
@@ -64,7 +62,7 @@ import {
 
 const fmtTime = (iso: string) => format(new Date(iso), 'yyyy-MM-dd HH:mm')
 
-/** 款式留空但填了多件数量时，单张卡片最多展开多少件（防止一次录入过多） */
+/** 单张款式卡片填了多件数量时最多展开多少件（防止一次录入过多） */
 const MAX_EXPAND_PIECES = 100
 /** 后端批量新建接口单次上限（CreatePickupRecordsBatchDto） */
 const BATCH_CREATE_SIZE = 100
@@ -110,12 +108,12 @@ const emptyDraft = (): StyleDraft => ({
 
 /**
  * 一张卡片最终生成几条记录：
- * 款式留空（只知道数量）且数量 > 1 时按件展开，每件是独立可勾选的记录；
- * 其余情况仍是原样一条（有款式的多件款沿用「已提件数」步进器）。
+ * 数量 > 1 时按件展开为多条独立记录（不再按件维护部分已提），每件可单独勾选已提；
+ * 数量为 1 或未填时仍是原样一条。
  */
 const pieceCount = (d: StyleDraft) => {
   const q = Math.floor(Number(d.quantity.trim()))
-  return d.style.trim() === '' && Number.isFinite(q) && q > 1 ? q : 1
+  return d.quantity.trim() !== '' && Number.isFinite(q) && q > 1 ? q : 1
 }
 
 export function PickupPage() {
@@ -295,14 +293,6 @@ export function PickupPage() {
     onError: (e: Error) => toast.error(e.message),
   })
 
-  // 多件款：设置已提件数
-  const markQtyMutation = useMutation({
-    mutationFn: ({ id, pickedQty }: { id: number; pickedQty: number }) =>
-      markPickupRecordQty(id, pickedQty),
-    onSuccess: () => qc.invalidateQueries({ queryKey: ['pickup-records'] }),
-    onError: (e: Error) => toast.error(e.message),
-  })
-
   // 组头全选 / 全撤（同档口多款一次提交）
   const markBatchMutation = useMutation({
     mutationFn: ({ ids, picked }: { ids: number[]; picked: boolean }) =>
@@ -358,7 +348,7 @@ export function PickupPage() {
       }
       if (pieceCount(d) > MAX_EXPAND_PIECES) {
         toast.error(
-          `第 ${i + 1} 个款式未填款式名，最多展开 ${MAX_EXPAND_PIECES} 件`
+          `第 ${i + 1} 个款式数量过多，最多展开 ${MAX_EXPAND_PIECES} 件`
         )
         return
       }
@@ -381,7 +371,7 @@ export function PickupPage() {
         : filled.flatMap((d) => {
             const qty = toQty(d.quantity)
             const pieces = pieceCount(d)
-            // 款式留空 + 多件数量：按件展开为多条独立记录，每件可单独勾选已提
+            // 数量 > 1：按件展开为多条独立记录（具体款式 / 未知款式都适用），每件可单独勾选已提
             return Array.from({ length: pieces }, (_, i) => ({
               stall: stall.trim() || undefined,
               style: d.style.trim() || undefined,
@@ -412,7 +402,7 @@ export function PickupPage() {
   const remainingQtyTotal = totalQty - pickedQtyTotal
 
   const filledCount = drafts.filter(isDraftDirty).length
-  // 实际写入的记录条数：未知款式 + 多件数量会展开
+  // 实际写入的记录条数：多件数量会按件展开
   const expandedCount = drafts
     .filter(isDraftDirty)
     .reduce((n, d) => n + pieceCount(d), 0)
@@ -573,8 +563,8 @@ export function PickupPage() {
 
         <p className='text-xs text-muted-foreground'>
           所有字段均非必填；留空的卡片不会被保存。款式留空时可只保存档口信息；
-          款式留空但填了多件数量时，会按数量展开成多件独立记录（如填 6 展开 6
-          件），可逐件勾选已提。
+          填了多件数量时，会按数量展开成多件独立记录（如填 6 展开 6
+          件）归到同一档口分组下，可展开逐件勾选已提。
         </p>
       </form>
 
@@ -642,15 +632,10 @@ export function PickupPage() {
                           key={r.id}
                           record={r}
                           confirming={confirmDel === r.id}
-                          pendingMark={
-                            markMutation.isPending || markQtyMutation.isPending
-                          }
+                          pendingMark={markMutation.isPending}
                           pendingDel={deleteMutation.isPending}
                           onTogglePicked={(v) =>
                             markMutation.mutate({ id: r.id, picked: !!v })
-                          }
-                          onSetPickedQty={(n) =>
-                            markQtyMutation.mutate({ id: r.id, pickedQty: n })
                           }
                           onDelete={() => setConfirmDel(r.id)}
                           onConfirmDelete={() => deleteMutation.mutate(r.id)}
@@ -811,19 +796,10 @@ export function PickupPage() {
                               record={r}
                               nested
                               confirming={confirmDel === r.id}
-                              pendingMark={
-                                markMutation.isPending ||
-                                markQtyMutation.isPending
-                              }
+                              pendingMark={markMutation.isPending}
                               pendingDel={deleteMutation.isPending}
                               onTogglePicked={(v) =>
                                 markMutation.mutate({ id: r.id, picked: !!v })
-                              }
-                              onSetPickedQty={(n) =>
-                                markQtyMutation.mutate({
-                                  id: r.id,
-                                  pickedQty: n,
-                                })
                               }
                               onDelete={() => setConfirmDel(r.id)}
                               onConfirmDelete={() =>
@@ -1170,57 +1146,7 @@ function StallPicker({
   )
 }
 
-/** 多件款：已提件数增减控件（0 ~ quantity），满件自动置为已提完 */
-function PickedQtyStepper({
-  pickedQty,
-  quantity,
-  disabled,
-  onChange,
-}: {
-  pickedQty: number
-  quantity: number
-  disabled: boolean
-  onChange: (n: number) => void
-}) {
-  const dec = () => onChange(Math.max(pickedQty - 1, 0))
-  const inc = () => onChange(Math.min(pickedQty + 1, quantity))
-  return (
-    <span className='inline-flex items-center justify-center gap-0.5'>
-      <Button
-        size='sm'
-        variant='ghost'
-        className='h-6 w-6 p-0'
-        disabled={disabled || pickedQty <= 0}
-        onClick={dec}
-        title='已提 -1'
-      >
-        <Minus className='size-3' />
-      </Button>
-      <span
-        className={`min-w-9 text-center text-xs tabular-nums ${
-          pickedQty === quantity
-            ? 'font-medium text-primary'
-            : pickedQty > 0
-              ? 'font-medium'
-              : 'text-muted-foreground'
-        }`}
-      >
-        {pickedQty}/{quantity}
-      </span>
-      <Button
-        size='sm'
-        variant='ghost'
-        className='h-6 w-6 p-0'
-        disabled={disabled || pickedQty >= quantity}
-        onClick={inc}
-        title='已提 +1'
-      >
-        <Plus className='size-3' />
-      </Button>
-    </span>
-  )
-}
-
+/** 记录已提标记：统一为圆圈勾选，点击即标记已提 / 撤销已提 */
 function PickupRow({
   record: r,
   nested = false,
@@ -1228,7 +1154,6 @@ function PickupRow({
   pendingMark,
   pendingDel,
   onTogglePicked,
-  onSetPickedQty,
   onDelete,
   onConfirmDelete,
   onCancelDelete,
@@ -1240,13 +1165,10 @@ function PickupRow({
   pendingMark: boolean
   pendingDel: boolean
   onTogglePicked: (v: boolean) => void
-  onSetPickedQty: (n: number) => void
   onDelete: () => void
   onConfirmDelete: () => void
   onCancelDelete: () => void
 }) {
-  // 有数量的款（多件款）走「按件」标记，无数量走布尔勾选
-  const multi = r.quantity != null && r.quantity > 1
   const done = r.picked
 
   return (
@@ -1256,21 +1178,12 @@ function PickupRow({
       }`}
     >
       <TableCell className='text-center'>
-        {multi ? (
-          <PickedQtyStepper
-            pickedQty={r.pickedQty}
-            quantity={r.quantity as number}
-            disabled={pendingMark}
-            onChange={onSetPickedQty}
-          />
-        ) : (
-          <Checkbox
-            checked={r.picked}
-            disabled={pendingMark}
-            onCheckedChange={(v) => onTogglePicked(!!v)}
-            aria-label='已提标记'
-          />
-        )}
+        <Checkbox
+          checked={r.picked}
+          disabled={pendingMark}
+          onCheckedChange={(v) => onTogglePicked(!!v)}
+          aria-label='已提标记'
+        />
       </TableCell>
       {/* 款式列：子行缩进；档口在组头已显示，子行只写款式 */}
       <TableCell className={`font-medium ${nested ? 'pl-8' : ''}`}>

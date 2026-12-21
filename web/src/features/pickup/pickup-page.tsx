@@ -21,6 +21,7 @@ import {
   fetchProducts,
   fetchStalls,
   markPickupRecord,
+  markPickupRecordQty,
   markPickupRecordsBatch,
   type PickupRecord,
   type Product,
@@ -135,6 +136,8 @@ export function PickupPage() {
 
   // 记录列表里按档口分组展开的 key
   const [openGroups, setOpenGroups] = useState<Set<string>>(new Set())
+  // 历史遗留的多件记录（未拆成单件）按件展开
+  const [openPieces, setOpenPieces] = useState<Set<number>>(new Set())
 
   // 行内二次确认删除（单条按记录 id，整组按组 key）
   const [confirmDel, setConfirmDel] = useState<number | null>(null)
@@ -289,6 +292,14 @@ export function PickupPage() {
   const markMutation = useMutation({
     mutationFn: ({ id, picked }: { id: number; picked: boolean }) =>
       markPickupRecord(id, picked),
+    onSuccess: () => qc.invalidateQueries({ queryKey: ['pickup-records'] }),
+    onError: (e: Error) => toast.error(e.message),
+  })
+
+  // 历史多件记录按件勾选：设置已提件数
+  const markQtyMutation = useMutation({
+    mutationFn: ({ id, pickedQty }: { id: number; pickedQty: number }) =>
+      markPickupRecordQty(id, pickedQty),
     onSuccess: () => qc.invalidateQueries({ queryKey: ['pickup-records'] }),
     onError: (e: Error) => toast.error(e.message),
   })
@@ -627,6 +638,180 @@ export function PickupPage() {
                     // 只有一条记录的组直接平铺，不显示可展开的组头
                     if (g.records.length === 1) {
                       const r = g.records[0]
+                      // 历史遗留的多件记录（未拆成单件）：给一条也显示展开按钮，逐件勾选
+                      const pieces = Math.floor(r.quantity ?? 0)
+                      if (pieces > 1) {
+                        const expanded = openPieces.has(r.id)
+                        const toggleExpand = () =>
+                          setOpenPieces((prev) => {
+                            const next = new Set(prev)
+                            if (next.has(r.id)) next.delete(r.id)
+                            else next.add(r.id)
+                            return next
+                          })
+                        return (
+                          <Fragment key={r.id}>
+                            <TableRow
+                              className={`cursor-pointer ${
+                                expanded ? 'bg-muted/50 hover:bg-muted/50' : ''
+                              } ${r.picked ? 'opacity-60' : ''}`}
+                              onClick={toggleExpand}
+                              title='点击展开逐件明细'
+                            >
+                              <TableCell
+                                className='text-center'
+                                onClick={(e) => e.stopPropagation()}
+                              >
+                                <span className='inline-flex flex-col items-center gap-0.5'>
+                                  <Checkbox
+                                    checked={r.picked}
+                                    disabled={markMutation.isPending}
+                                    onCheckedChange={(v) =>
+                                      markMutation.mutate({
+                                        id: r.id,
+                                        picked: !!v,
+                                      })
+                                    }
+                                    aria-label='已提标记'
+                                  />
+                                  <span className='text-[10px] text-muted-foreground tabular-nums'>
+                                    {r.pickedQty}/{r.quantity}
+                                  </span>
+                                </span>
+                              </TableCell>
+                              <TableCell className='font-medium whitespace-nowrap'>
+                                <span className='flex items-center gap-1'>
+                                  {expanded ? (
+                                    <ChevronDown className='h-3.5 w-3.5 text-muted-foreground' />
+                                  ) : (
+                                    <ChevronRight className='h-3.5 w-3.5 text-muted-foreground' />
+                                  )}
+                                  {r.stall ? (
+                                    <span className='flex items-center gap-1'>
+                                      <Store className='size-3.5 text-muted-foreground' />
+                                      {r.stall}
+                                      {r.style && (
+                                        <span className='font-normal text-muted-foreground'>
+                                          · {r.style}
+                                        </span>
+                                      )}
+                                    </span>
+                                  ) : (
+                                    <span className='text-muted-foreground'>
+                                      {r.style || '未填档口'}
+                                    </span>
+                                  )}
+                                  <Badge
+                                    variant='secondary'
+                                    className='text-[10px]'
+                                  >
+                                    {pieces} 件
+                                  </Badge>
+                                </span>
+                              </TableCell>
+                              <TableCell>{r.color || '—'}</TableCell>
+                              <TableCell>{r.size || '—'}</TableCell>
+                              <TableCell className='text-right font-semibold'>
+                                {r.quantity}
+                              </TableCell>
+                              <TableCell>
+                                <AddressCell value={r.address} />
+                              </TableCell>
+                              <TableCell>
+                                <AddressCell value={r.address2} />
+                              </TableCell>
+                              <TableCell className='text-xs whitespace-nowrap text-muted-foreground'>
+                                {fmtTime(r.createdAt)}
+                              </TableCell>
+                              <TableCell className='max-w-[180px] text-xs text-muted-foreground'>
+                                {r.remark || '—'}
+                              </TableCell>
+                              <TableCell
+                                className='text-right'
+                                onClick={(e) => e.stopPropagation()}
+                              >
+                                {confirmDel === r.id ? (
+                                  <span className='inline-flex items-center gap-1'>
+                                    <Button
+                                      size='sm'
+                                      variant='destructive'
+                                      className='h-7 text-xs'
+                                      disabled={deleteMutation.isPending}
+                                      onClick={() =>
+                                        deleteMutation.mutate(r.id)
+                                      }
+                                    >
+                                      确认删除
+                                    </Button>
+                                    <Button
+                                      size='sm'
+                                      variant='ghost'
+                                      className='h-7 text-xs'
+                                      onClick={() => setConfirmDel(null)}
+                                    >
+                                      取消
+                                    </Button>
+                                  </span>
+                                ) : (
+                                  <Button
+                                    size='sm'
+                                    variant='ghost'
+                                    className='h-7 w-7 p-0 text-muted-foreground'
+                                    onClick={() => setConfirmDel(r.id)}
+                                    title='删除该记录'
+                                  >
+                                    <Trash2 className='size-4' />
+                                  </Button>
+                                )}
+                              </TableCell>
+                            </TableRow>
+                            {expanded &&
+                              Array.from({ length: pieces }, (_, i) => (
+                                <TableRow
+                                  key={`${r.id}-piece-${i}`}
+                                  className='bg-muted/20 hover:bg-muted/20'
+                                >
+                                  <TableCell className='text-center'>
+                                    <Checkbox
+                                      checked={r.pickedQty > i}
+                                      disabled={markQtyMutation.isPending}
+                                      onCheckedChange={(v) =>
+                                        markQtyMutation.mutate({
+                                          id: r.id,
+                                          pickedQty: v
+                                            ? Math.max(r.pickedQty, i + 1)
+                                            : Math.min(r.pickedQty, i),
+                                        })
+                                      }
+                                      aria-label={`第 ${i + 1} 件已提标记`}
+                                    />
+                                  </TableCell>
+                                  <TableCell className='pl-8 font-medium'>
+                                    · 第 {i + 1} 件
+                                  </TableCell>
+                                  <TableCell>{r.color || '—'}</TableCell>
+                                  <TableCell>{r.size || '—'}</TableCell>
+                                  <TableCell className='text-right'>
+                                    1
+                                  </TableCell>
+                                  <TableCell>
+                                    <AddressCell value={r.address} />
+                                  </TableCell>
+                                  <TableCell>
+                                    <AddressCell value={r.address2} />
+                                  </TableCell>
+                                  <TableCell className='text-xs whitespace-nowrap text-muted-foreground'>
+                                    {fmtTime(r.createdAt)}
+                                  </TableCell>
+                                  <TableCell className='max-w-[180px] text-xs text-muted-foreground'>
+                                    {r.remark || '—'}
+                                  </TableCell>
+                                  <TableCell />
+                                </TableRow>
+                              ))}
+                          </Fragment>
+                        )
+                      }
                       return (
                         <PickupRow
                           key={r.id}

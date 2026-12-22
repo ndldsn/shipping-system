@@ -39,6 +39,7 @@ import {
 import { diskStorage } from 'multer';
 import { tmpdir } from 'node:os';
 import { basename, dirname, extname, isAbsolute, join, resolve } from 'node:path';
+import { AdminGuard } from '../auth/admin.guard.js';
 import { JwtAuthGuard } from '../auth/jwt-auth.guard.js';
 import { PrismaService } from '../prisma/prisma.service.js';
 import { ORDER_STATUS_LABEL, OrderStatus } from '../shared/order-state/order-status.js';
@@ -247,6 +248,7 @@ export class SystemController {
 
   /** 批量导入 CSV：按表头映射批量新建，返回成功/跳过条数。导出文件可直接再导入（订单为新建初始单） */
   @Post('import/:kind')
+  @UseGuards(AdminGuard)
   async importCsv(
     @Param('kind') kind: Kind,
     @Body() dto: { csv: string },
@@ -361,6 +363,7 @@ export class SystemController {
   }
 
   @Get('export/:kind')
+  @UseGuards(AdminGuard)
   async export(@Param('kind') kind: Kind, @Res() res: Response) {
     const stamp = new Date().toISOString().slice(0, 10);
     let filename = `export-${kind}-${stamp}.csv`;
@@ -454,6 +457,7 @@ export class SystemController {
    * 不再直接读取正在写入的活动库文件；快照临时文件在响应结束/出错后清理。
    */
   @Get('backup')
+  @UseGuards(AdminGuard)
   async backup(@Res() res: Response) {
     const dbPath = resolveDbPath(this.config);
     if (!existsSync(dbPath)) {
@@ -487,6 +491,7 @@ export class SystemController {
    * 校验失败自动用恢复前快照回滚，原库数据保持完整。并发恢复请求返回 409。
    */
   @Post('restore')
+  @UseGuards(AdminGuard)
   @UseInterceptors(
     FileInterceptor('file', {
       storage: diskStorage({
@@ -719,6 +724,7 @@ export class SystemController {
   }
 
   @Put('settings')
+  @UseGuards(AdminGuard)
   async updateSettings(@Body() dto: UpdateSettingsDto) {
     for (const [key, value] of Object.entries(dto)) {
       if (value === undefined) continue;

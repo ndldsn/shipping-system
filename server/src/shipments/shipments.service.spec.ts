@@ -1,5 +1,7 @@
 import { BadRequestException } from '@nestjs/common';
+import type { ConfigService } from '@nestjs/config';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { SystemController } from '../system/system.module.js';
 import {
   createTempDatabase,
   type TempDatabase,
@@ -66,8 +68,12 @@ async function createLegacyOrder(
   });
 }
 
-function shipDto(items?: ShipLineDto[]): ShipOrderDto {
-  return { checklist, ...(items ? { items } : {}) };
+function shipDto(items?: ShipLineDto[], freight?: number): ShipOrderDto {
+  return {
+    checklist,
+    ...(items ? { items } : {}),
+    ...(freight !== undefined ? { freight } : {}),
+  };
 }
 
 describe('ShipmentsService.ship R-03 无明细旧单/CSV 单', () => {
@@ -219,6 +225,140 @@ describe('ShipmentsService.ship R-03 无明细旧单/CSV 单', () => {
       ).toBe(0);
     },
   );
+
+  it('无明细旧单全发后撤回（unship）回退备货中，再次发货不再卡死', async () => {
+    const legacy = await createLegacyOrder({ quantity: 2 });
+    await orders.confirm(legacy.id, 'tester');
+
+    const shipped = await shipments.ship(
+      legacy.id,
+      shipDto([{ itemId: 0, quantity: 2 }]),
+      'tester',
+    );
+    expect(shipped.status).toBe('SHIPPED');
+    const itemId = shipped.items[0].id;
+    expect(itemId).toBeGreaterThan(0);
+
+    const unshipped = await shipments.unship(legacy.id, 'tester');
+    expect(unshipped.status).toBe('STALL_PREPARING');
+    const leg = await prisma.logisticsLeg.findFirstOrThrow({
+      where: { orderId: legacy.id, legType: 'outbound' },
+    });
+    expect(leg.status).toBe('CANCELLED');
+    const itemAfterUnship = await prisma.salesOrderItem.findFirstOrThrow({
+      where: { orderId: legacy.id },
+    });
+    expect(itemAfterUnship.shippedQty).toBe(0);
+
+    // 撤回后剩余 2 件可再次勾选发出（附录 B 死锁场景的反向验证）
+    const reshipped = await shipments.ship(
+      legacy.id,
+      shipDto([{ itemId: 0, quantity: 2 }]),
+      'tester',
+    );
+    expect(reshipped.status).toBe('SHIPPED');
+    expect(reshipped.items[0]).toMatchObject({ id: itemId, shippedQty: 2, remaining: 0 });
+  });
+
+  it('无明细旧单部分发货（PARTIALLY_SHIPPED）后撤回，退回备货中且可补发完成', async () => {
+    const legacy = await createLegacyOrder({ quantity: 2 });
+    await orders.confirm(legacy.id, 'tester');
+
+    const partial = await shipments.ship(
+      legacy.id,
+      shipDto([{ itemId: 0, quantity: 1 }]),
+      'tester',
+    );
+    expect(partial.status).toBe('PARTIALLY_SHIPPED');
+
+    const unshipped = await shipments.unship(legacy.id, 'tester');
+    expect(unshipped.status).toBe('STALL_PREPARING');
+
+    const completed = await shipments.ship(
+      legacy.id,
+      shipDto([{ itemId: 0, quantity: 2 }]),
+      'tester',
+    );
+    expect(completed.status).toBe('SHIPPED');
+    const items = await prisma.salesOrderItem.findMany({
+      where: { orderId: legacy.id },
+    });
+    expect(items).toHaveLength(1);
+    expect(items[0]).toMatchObject({ quantity: 2, shippedQty: 2 });
+  });
+
+  it('真实 CSV 导入 → 确认 → 发货 → 撤回 → 再发货全链路无死锁', async () => {
+    // 走真实 SystemController.importCsv('orders')：按 CSV 表头建单，只写主表、不建明细
+    const csv = [
+      '款名,颜色,尺码,数量,代发价,代购报价,微信名,收件人,电话,省,市,区,详细地址',
+      '旧款A,红,L,2,40,80,小张,张三,13800138000,浙江省,杭州市,西湖区,文三路100号',
+    ].join('\r\n');
+    const system = new SystemController(prisma, {} as ConfigService);
+    const imported = await system.importCsv('orders', { csv });
+    expect(imported).toMatchObject({ created: 1, skipped: 0, total: 1 });
+
+    const legacy = await prisma.salesOrder.findFirstOrThrow({
+      where: { orderNo: { startsWith: 'IMP-' } },
+    });
+    expect(legacy).toMatchObject({
+      status: 'PENDING_CONFIRM',
+      productName: '旧款A',
+      color: '红',
+      size: 'L',
+      quantity: 2,
+      dropshipPrice: 40,
+      freight: 0,
+      quoteAmount: 80,
+      receiverName: '张三',
+      receiverPhone: '13800138000',
+    });
+    expect(
+      await prisma.salesOrderItem.count({ where: { orderId: legacy.id } }),
+    ).toBe(0);
+
+    const confirmed = await orders.confirm(legacy.id, 'tester');
+    expect(confirmed.status).toBe('STALL_PREPARING');
+
+    // 首次发货：物化明细，全发进入 SHIPPED（而不是卡在 PARTIALLY_SHIPPED）
+    const shipped = await shipments.ship(
+      legacy.id,
+      shipDto([{ itemId: 0, quantity: 2 }]),
+      'tester',
+    );
+    expect(shipped.status).toBe('SHIPPED');
+    expect(shipped.shippedQuantity).toBe(2);
+    expect(shipped.remainingQuantity).toBe(0);
+    expect(shipped.items[0]).toMatchObject({
+      productId: null,
+      productName: '旧款A',
+      color: '红',
+      size: 'L',
+      quantity: 2,
+      shippedQty: 2,
+      remaining: 0,
+    });
+    expect(shipped.items[0].id).toBeGreaterThan(0);
+
+    // 撤回：状态与件数回到发货前，已物化的明细保留但已发件数清零
+    const unshipped = await shipments.unship(legacy.id, 'tester');
+    expect(unshipped.status).toBe('STALL_PREPARING');
+    expect(unshipped.shippedQuantity).toBe(0);
+    expect(unshipped.remainingQuantity).toBe(2);
+    expect(unshipped.items[0]).toMatchObject({ remaining: 2 });
+    expect(unshipped.items[0].id).toBe(shipped.items[0].id);
+
+    // 不传 items 再发一次 → 正常明细路径直接 SHIPPED，物流条数累计 2（1 作废 + 1 有效）
+    const reshipped = await shipments.ship(legacy.id, shipDto(), 'tester');
+    expect(reshipped.status).toBe('SHIPPED');
+    expect(reshipped.shippedQuantity).toBe(2);
+    expect(reshipped.remainingQuantity).toBe(0);
+    expect(reshipped.items[0].id).toBe(shipped.items[0].id);
+    const legs = await prisma.logisticsLeg.findMany({
+      where: { orderId: legacy.id, legType: 'outbound' },
+    });
+    expect(legs).toHaveLength(2);
+    expect(legs.filter((l) => l.status === 'CANCELLED')).toHaveLength(1);
+  });
 
   it('无明细旧单分两次以合成 itemId:0 发货时只物化一条明细，第二次补发后 SHIPPED', async () => {
     const legacy = await createLegacyOrder({ quantity: 2 });
@@ -379,5 +519,87 @@ describe('ShipmentsService.ship 正常多明细回归', () => {
         where: { orderId: order.id, action: 'SHIP' },
       }),
     ).toBe(2);
+  });
+});
+
+describe('ShipmentsService.ship 运费入口报价不变量（报价 = 明细合计 + 运费）', () => {
+  it('多款订单发货时改运费，报价按明细合计同步重算，不出现报价≠明细合计', async () => {
+    const a = await prisma.product.create({
+      data: { name: 'A款', costPrice: 10, dropshipPrice: 30 },
+    });
+    const b = await prisma.product.create({
+      data: { name: 'B款', costPrice: 20, dropshipPrice: 50 },
+    });
+    const order = await orders.create(
+      {
+        productId: a.id,
+        productName: a.name,
+        color: '黑',
+        size: 'M',
+        quantity: 2,
+        dropshipPrice: 30,
+        freight: 5,
+        receiverName: '张三',
+        receiverPhone: '13800138000',
+        province: '浙江省',
+        city: '杭州市',
+        district: '西湖区',
+        address: '文三路100号',
+        items: [
+          {
+            productId: a.id,
+            productName: a.name,
+            color: '黑',
+            size: 'M',
+            quantity: 2,
+            dropshipPrice: 30,
+          },
+          {
+            productId: b.id,
+            productName: b.name,
+            color: '白',
+            size: 'L',
+            quantity: 1,
+            dropshipPrice: 50,
+          },
+        ],
+      },
+      'creator',
+    );
+    expect(order.quoteAmount).toBe(115);
+
+    const shipped = await shipments.ship(
+      order.id,
+      shipDto(undefined, 10),
+      'tester',
+    );
+    expect(shipped.status).toBe('SHIPPED');
+
+    const raw = await prisma.salesOrder.findUniqueOrThrow({
+      where: { id: order.id },
+    });
+    expect(raw.freight).toBe(10);
+    // 明细合计 30×2 + 50×1 = 110，报价须重算为 110 + 10 = 120（不能停留在 115）
+    expect(raw.quoteAmount).toBe(120);
+  });
+
+  it('无明细旧单首次发货同时改运费时，物化明细后报价按同一条明细重算', async () => {
+    const legacy = await createLegacyOrder({ quantity: 2 });
+    // 主表快照：40×2 = 80，运费 5，报价 85
+    expect(legacy.quoteAmount).toBe(85);
+    await orders.confirm(legacy.id, 'tester');
+
+    await shipments.ship(legacy.id, shipDto(undefined, 0), 'tester');
+
+    const raw = await prisma.salesOrder.findUniqueOrThrow({
+      where: { id: legacy.id },
+    });
+    expect(raw.status).toBe('SHIPPED');
+    expect(raw.freight).toBe(0);
+    expect(raw.quoteAmount).toBe(80);
+    const item = await prisma.salesOrderItem.findFirstOrThrow({
+      where: { orderId: legacy.id },
+    });
+    expect(item.dropshipPrice * item.quantity + raw.freight).toBe(raw.quoteAmount);
   });
 });

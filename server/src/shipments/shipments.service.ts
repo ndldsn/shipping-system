@@ -362,10 +362,24 @@ export class ShipmentsService {
     const checklist = JSON.stringify(dto.checklist);
     const shippedAt = dto.shippedAt ?? new Date();
 
+    // 明细此时已物化并累加完本次件数，是重算报价的唯一事实源
+    const after = await this.prisma.salesOrderItem.findMany({
+      where: { orderId },
+    });
+
+    // 发货入口也允许改运费：运费变了报价必须按「明细合计 + 新运费」同步重算，
+    // 否则同一订单会出现报价≠明细合计的脱节（与建单/编辑口径一致）。
     if (dto.freight !== undefined) {
+      const goods = after.reduce(
+        (sum, l) => sum + l.dropshipPrice * l.quantity,
+        0,
+      );
       await this.prisma.salesOrder.update({
         where: { id: orderId },
-        data: { freight: dto.freight },
+        data: {
+          freight: dto.freight,
+          quoteAmount: Number((goods + dto.freight).toFixed(2)),
+        },
       });
     }
 
@@ -407,9 +421,6 @@ export class ShipmentsService {
       });
     }
 
-    const after = await this.prisma.salesOrderItem.findMany({
-      where: { orderId },
-    });
     // 缺货已退款的款不算“待发”，避免订单永远停在部分发货
     const effective = after.filter((l) => !l.refundedAt);
     const allShipped =

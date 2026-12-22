@@ -25,7 +25,12 @@ export class AuthService {
     if (!ok) {
       throw new UnauthorizedException('用户名或密码错误');
     }
-    const token = await this.jwt.signAsync({ sub: user.id, username: user.username });
+    const token = await this.jwt.signAsync({
+      sub: user.id,
+      username: user.username,
+      role: user.role,
+      tokenVersion: user.tokenVersion,
+    });
     return {
       token,
       user: { id: user.id, username: user.username, name: user.name, role: user.role },
@@ -52,15 +57,20 @@ export class AuthService {
     }
 
     const passwordHash = await bcrypt.hash(dto.newPassword, 10);
-    await this.prisma.user.update({
-      where: { id: userId },
-      data: { passwordHash },
-    });
+    // 同一事务里更新密码哈希并把 tokenVersion +1：改密后旧 token 立即失效
+    const updated = await this.prisma.$transaction(async (tx) =>
+      tx.user.update({
+        where: { id: userId },
+        data: { passwordHash, tokenVersion: { increment: 1 } },
+      }),
+    );
 
     // 签发新 token，当前设备无需重新登录
     const token = await this.jwt.signAsync({
-      sub: user.id,
-      username: user.username,
+      sub: updated.id,
+      username: updated.username,
+      role: updated.role,
+      tokenVersion: updated.tokenVersion,
     });
     return { token };
   }

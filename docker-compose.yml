@@ -6,8 +6,13 @@ services:
     restart: unless-stopped
     environment:
       DATABASE_URL: file:/data/dev.db
-      JWT_SECRET: ${JWT_SECRET:-change-me-in-production}
+      # 生产必须显式配置强随机 JWT 密钥（如 openssl rand -hex 32），写入 .env 或部署环境。
+      # 这里不再提供公开默认值：未配置/仍为占位值时 server 生产启动即失败（fail-fast），
+      # 避免用公开默认串伪造任意用户 token。
+      JWT_SECRET: ${JWT_SECRET}
       PORT: "3000"
+      # 统一容器时区为上海：日界、单号日期（DD+yyMMdd）与「今日」统计按北京时间计算
+      TZ: Asia/Shanghai
     volumes:
       - ./data:/data
       - ./data/uploads:/app/uploads
@@ -19,6 +24,8 @@ services:
     image: ${WEB_IMAGE:-ndldsn/shipping-system-web:latest}
     build: ./web
     restart: unless-stopped
+    environment:
+      TZ: Asia/Shanghai
     ports:
       # 只绑定宿主机回环地址，外网访问由宿主机 Nginx/Caddy 反代到 127.0.0.1:${WEB_PORT}
       - "127.0.0.1:${WEB_PORT:-8080}:80"

@@ -14,6 +14,12 @@ RUN npx prisma generate && pnpm build
 FROM node:22 AS runner
 WORKDIR /app
 ENV NODE_ENV=production
+# 统一容器时区为上海：日界、单号日期与「今日」统计按北京时间计算（R-09）
+ENV TZ=Asia/Shanghai
+RUN apt-get update \
+  && apt-get install -y --no-install-recommends tzdata \
+  && ln -snf /usr/share/zoneinfo/$TZ /etc/localtime && echo $TZ > /etc/timezone \
+  && rm -rf /var/lib/apt/lists/*
 RUN corepack enable && groupadd -r app && useradd -r -g app app
 COPY --from=build /app/package.json /app/pnpm-lock.yaml ./
 COPY --from=build /app/node_modules ./node_modules

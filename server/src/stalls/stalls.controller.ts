@@ -11,6 +11,7 @@ import {
 } from '@nestjs/common';
 import { JwtAuthGuard } from '../auth/jwt-auth.guard.js';
 import { CreateStallDto } from './dto/create-stall.dto.js';
+import { UpdateStallDto } from './dto/update-stall.dto.js';
 import { StallsService } from './stalls.service.js';
 
 @UseGuards(JwtAuthGuard)
@@ -29,7 +30,7 @@ export class StallsController {
   }
 
   @Patch(':id')
-  update(@Param('id', ParseIntPipe) id: number, @Body() dto: Partial<CreateStallDto>) {
+  update(@Param('id', ParseIntPipe) id: number, @Body() dto: UpdateStallDto) {
     return this.stalls.update(id, dto);
   }
 

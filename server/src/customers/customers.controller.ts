@@ -14,6 +14,7 @@ import { JwtAuthGuard } from '../auth/jwt-auth.guard.js';
 import { CustomersService } from './customers.service.js';
 import { CreateCustomerDto } from './dto/create-customer.dto.js';
 import { ListCustomersDto } from './dto/list-customers.dto.js';
+import { UpdateCustomerDto } from './dto/update-customer.dto.js';
 
 @UseGuards(JwtAuthGuard)
 @Controller('customers')
@@ -31,7 +32,7 @@ export class CustomersController {
   }
 
   @Patch(':id')
-  update(@Param('id', ParseIntPipe) id: number, @Body() dto: Partial<CreateCustomerDto>) {
+  update(@Param('id', ParseIntPipe) id: number, @Body() dto: UpdateCustomerDto) {
     return this.customers.update(id, dto);
   }
 

@@ -366,7 +366,7 @@ export function AftersalesPage() {
                           onClick={() => {
                             if (
                               window.confirm(
-                                `删除售后单 ${item.aftersaleNo}？订单将恢复开单前状态（未发货订单回到「档口备货中」，已发货订单回到「已签收」）`
+                                `删除售后单 ${item.aftersaleNo}？订单将恢复至开单前的真实状态（如档口备货中、已发货、部分发货、已签收或物流异常）`
                               )
                             ) {
                               deleteMutation.mutate(item.id)

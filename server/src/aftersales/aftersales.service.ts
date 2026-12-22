@@ -30,13 +30,14 @@ const AFTERSALE_FROM: OrderStatus[] = [
   OrderStatus.LOGISTICS_EXCEPTION,
 ];
 
-/** 已交货前态：关闭/删除售后单时恢复到「已签收」；其余未发货前态回到「档口备货中」 */
-const DELIVERED_BEFORE_AFTERSALE: ReadonlySet<string> = new Set([
-  OrderStatus.SHIPPED,
-  OrderStatus.RECEIVED,
-  OrderStatus.PARTIALLY_SHIPPED,
-  OrderStatus.LOGISTICS_EXCEPTION,
-]);
+/**
+ * 关闭/删除未关闭售后单时允许回退到开单前记录的真实状态。
+ * 这是对 AFTER_SALE 的补偿回滚（不属于正常前进流转），因此由售后事务单独放行；
+ * 全局 ORDER_TRANSITIONS 不在本线文件所有权内，保持不动。
+ */
+function isRestorablePreviousStatus(status: string | null): status is OrderStatus {
+  return status !== null && (AFTERSALE_FROM as string[]).includes(status);
+}
 
 /** 金额按分舍入（先消除二进制浮点尾差，再四舍五入到分） */
 function toCents(value: number): number {
@@ -247,7 +248,7 @@ export class AftersalesService {
     return this.detail(updated.id);
   }
 
-  /** 关闭售后单：全额退款 →「已退款」；其余结果按开单前真实状态恢复，取消 →「已取消」 */
+  /** 关闭售后单：全额退款 →「已退款」；取消 →「已取消」；其余结果按开单前真实状态原样恢复 */
   async close(id: number, dto: CloseAftersaleDto, operator?: string) {
     await this.runInTransaction(async (tx) => {
       const row = await tx.aftersale.findUnique({ where: { id } });
@@ -291,13 +292,13 @@ export class AftersalesService {
           );
         }
         if (dto.result === 'REFUNDED') {
-          if (amountCents > remainingCents) {
-            throw new BadRequestException(
-              `退款金额不能超过剩余可退金额 ${remainingText}，不能超退`,
-            );
-          }
-          // 容差 ≤ 0.01 元（1 分），覆盖历史小数位尾差；绝不允许超过剩余可退
-          if (remainingCents - amountCents > 1) {
+          // 全额必须分厘不差结清剩余应退：少退会留下永远无法再退的尾款，多退会超退
+          if (amountCents !== remainingCents) {
+            if (amountCents > remainingCents) {
+              throw new BadRequestException(
+                `退款金额不能超过剩余可退金额 ${remainingText}，不能超退`,
+              );
+            }
             throw new BadRequestException(
               `「已退款」（全额）本次退款金额必须等于剩余可退金额 ${remainingText}，请核对后重试`,
             );
@@ -309,19 +310,16 @@ export class AftersalesService {
         }
       }
 
-      // 处理完成 / 取消 → 按开单前真实状态恢复；全额退款 → 已退款；整单取消 → 已取消
-      const to =
+      // 处理完成/部分退款 → 按开单前真实状态恢复；全额退款 → 已退款；整单取消 → 已取消
+      const restorePrevious = dto.result !== 'CANCELLED' && dto.result !== 'REFUNDED';
+      const to: OrderStatus =
         dto.result === 'CANCELLED'
           ? OrderStatus.CANCELLED
           : dto.result === 'REFUNDED'
             ? OrderStatus.REFUNDED
             : await this.resolveRestoreTarget(tx, row.orderId);
       const from = order.status as OrderStatus;
-      if (!canTransition(from, to)) {
-        throw new BadRequestException(
-          `不允许从「${ORDER_STATUS_LABEL[from]}」流转到「${ORDER_STATUS_LABEL[to]}」`,
-        );
-      }
+      this.assertTransition(from, to, restorePrevious);
 
       const handledAt = new Date();
       // 条件更新作为幂等/并发保护：只有仍处于未关闭状态的售后单才能被本次关闭
@@ -369,6 +367,7 @@ export class AftersalesService {
         `售后 ${row.aftersaleNo} 关闭：${RESULT_LABEL[dto.result] ?? dto.result}${
           isRefund ? ` ¥${refundAmount}` : ''
         }${dto.handlerNote ? `（${dto.handlerNote}）` : ''}`,
+        restorePrevious,
       );
     });
     return this.detail(id);
@@ -385,18 +384,14 @@ export class AftersalesService {
       const order = await tx.salesOrder.findUnique({ where: { id: row.orderId } });
       if (!order) throw new NotFoundException('订单不存在');
 
-      // 先按开单前真实状态确定恢复目标，再在事务内删除售后单并回滚订单
+      // 先按开单前真实状态确定恢复目标，再在事务内删除售后单并原样回滚订单
       const to =
         order.status === OrderStatus.AFTER_SALE
           ? await this.resolveRestoreTarget(tx, row.orderId)
           : null;
       if (to) {
         const from = order.status as OrderStatus;
-        if (!canTransition(from, to)) {
-          throw new BadRequestException(
-            `不允许从「${ORDER_STATUS_LABEL[from]}」流转到「${ORDER_STATUS_LABEL[to]}」`,
-          );
-        }
+        this.assertTransition(from, to, true);
       }
       const deleted = await tx.aftersale.deleteMany({
         where: { id, status: { in: ['OPEN', 'HANDLING'] } },
@@ -413,6 +408,7 @@ export class AftersalesService {
           'AFTERSALE_DELETE',
           operator,
           `删除售后单 ${row.aftersaleNo}`,
+          true,
         );
       } else {
         await tx.orderLog.create({
@@ -534,13 +530,10 @@ export class AftersalesService {
     action: string,
     operator?: string,
     note?: string,
+    rollback = false,
   ) {
     const from = order.status as OrderStatus;
-    if (!canTransition(from, to)) {
-      throw new BadRequestException(
-        `不允许从「${ORDER_STATUS_LABEL[from]}」流转到「${ORDER_STATUS_LABEL[to]}」`,
-      );
-    }
+    this.assertTransition(from, to, rollback);
     return tx.salesOrder.update({
       where: { id: order.id },
       data: {
@@ -550,6 +543,18 @@ export class AftersalesService {
         },
       },
     });
+  }
+
+  /** 正常流转查全局状态表；仅售后回滚允许 AFTER_SALE 原样退回开单前记录的可售后状态 */
+  private assertTransition(from: OrderStatus, to: OrderStatus, rollback = false) {
+    const allowed =
+      canTransition(from, to) ||
+      (rollback && from === OrderStatus.AFTER_SALE && isRestorablePreviousStatus(to));
+    if (!allowed) {
+      throw new BadRequestException(
+        `不允许从「${ORDER_STATUS_LABEL[from]}」流转到「${ORDER_STATUS_LABEL[to]}」`,
+      );
+    }
   }
 
   /** 最近一次带 fromStatus 的开售后日志，即本轮售后开单前的真实订单状态 */
@@ -569,18 +574,32 @@ export class AftersalesService {
     return opened?.fromStatus ?? null;
   }
 
-  /** 关闭/删除未关闭售后单时的订单恢复目标：已交货前态回已签收，未发货前态回备货中 */
+  /** 关闭/删除未关闭售后单时的订单恢复目标：开单日志记录的真实前态；缺失日志时才做保守推断 */
   private async resolveRestoreTarget(
     tx: Prisma.TransactionClient,
     orderId: number,
   ): Promise<OrderStatus> {
     const previous = await this.latestOpenFromStatus(tx, orderId);
-    if (previous) {
-      return DELIVERED_BEFORE_AFTERSALE.has(previous)
-        ? OrderStatus.RECEIVED
-        : OrderStatus.STALL_PREPARING;
-    }
-    // 兼容缺失 fromStatus 的历史日志：只看仍有效的对客物流，不再用残留的历史 SHIP 日志判断
+    if (isRestorablePreviousStatus(previous)) return previous;
+
+    // 兼容缺失 fromStatus 的历史日志：只认最近一次整单撤回之后的 SHIP 日志；
+    // 撤回保留的历史 SHIP 一律不计入“已发货”，再以仍有效的对客物流兜底。
+    const lastUnship = await tx.orderLog.findFirst({
+      where: { orderId, action: 'UNSHIP' },
+      orderBy: { id: 'desc' },
+      select: { id: true },
+    });
+    const validShip = await tx.orderLog.findFirst({
+      where: {
+        orderId,
+        action: 'SHIP',
+        ...(lastUnship ? { id: { gt: lastUnship.id } } : {}),
+      },
+      select: { id: true },
+    });
+    if (validShip) return OrderStatus.RECEIVED;
+    if (lastUnship) return OrderStatus.STALL_PREPARING;
+
     const activeOutbound = await tx.logisticsLeg.findFirst({
       where: { orderId, legType: 'outbound', status: { not: 'CANCELLED' } },
       select: { id: true },

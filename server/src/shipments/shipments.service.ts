@@ -3,6 +3,7 @@ import {
   Injectable,
   NotFoundException,
 } from '@nestjs/common';
+import { Prisma } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service.js';
 import { OrderFlowService } from '../shared/order-state/order-flow.service.js';
 import {
@@ -276,60 +277,78 @@ export class ShipmentsService {
       );
     }
 
-    const lines = await this.prisma.salesOrderItem.findMany({
-      where: { orderId },
-      orderBy: { sortOrder: 'asc' },
-    });
     const remainingOf = (l: { quantity: number; shippedQty: number }) =>
       Math.max(0, l.quantity - l.shippedQty);
 
-    // 本次要发的明细行：不传 items = 把剩余未发的一次发完（缺货退款的款不发）
-    const plan = dto.items?.length
-      ? dto.items
-      : lines
-          .filter((l) => !l.refundedAt && remainingOf(l) > 0)
-          .map((l) => ({ itemId: l.id, quantity: remainingOf(l) }));
+    let shippedTotal = 0;
+    await this.prisma.$transaction(
+      async (tx) => {
+        let lines = await tx.salesOrderItem.findMany({
+          where: { orderId },
+          orderBy: { sortOrder: 'asc' },
+        });
+        // CSV/历史无明细订单：首次发货时按主表快照物化一条真实明细，后续发货走正常明细逻辑
+        if (!lines.length) {
+          const materialized = await this.materializeLegacyItem(tx, order);
+          lines = [materialized];
+        }
+        // 本次要发的明细行：不传 items = 把剩余未发的一次发完（缺货退款的款不发）
+        const plan = dto.items?.length
+          ? dto.items
+          : lines
+              .filter((l) => !l.refundedAt && remainingOf(l) > 0)
+              .map((l) => ({ itemId: l.id, quantity: remainingOf(l) }));
 
-    const shippedTotal = plan.reduce((s, p) => s + p.quantity, 0);
-    if (lines.length && !shippedTotal) {
-      throw new BadRequestException('没有可发货的款式（该单已全部发完）');
-    }
-
-    if (lines.length) {
-      // 兜底：到货/质检已下线，这里只挡已退款与重复勾选
-      const seen = new Set<number>();
-      for (const p of plan) {
-        const line = lines.find((l) => l.id === p.itemId);
-        if (!line) {
-          throw new BadRequestException(`明细行 ${p.itemId} 不属于该订单`);
+        // 兜底：到货/质检已下线，这里只挡已退款、重复勾选、越界数量与无货可发
+        const seen = new Set<number>();
+        const updates: Array<{ id: number; quantity: number }> = [];
+        let total = 0;
+        for (const p of plan) {
+          // 无明细旧单前端曾用合成 itemId:0 占位；订单仅有唯一明细时映射为该行
+          const resolvedId =
+            p.itemId === 0 && lines.length === 1 ? lines[0].id : p.itemId;
+          const line = lines.find((l) => l.id === resolvedId);
+          if (!line) {
+            throw new BadRequestException(`明细行 ${p.itemId} 不属于该订单`);
+          }
+          if (line.refundedAt) {
+            throw new BadRequestException(
+              `「${line.productName} ${line.color}/${line.size}」缺货已退款，不再发货`,
+            );
+          }
+          if (seen.has(resolvedId)) {
+            throw new BadRequestException(
+              `「${line.productName} ${line.color}/${line.size}」重复勾选，请合并数量`,
+            );
+          }
+          seen.add(resolvedId);
+          const rest = remainingOf(line);
+          if (!Number.isInteger(p.quantity) || p.quantity < 1) {
+            throw new BadRequestException(
+              `「${line.productName} ${line.color}/${line.size}」发货数量须为 1..${rest} 件`,
+            );
+          }
+          if (p.quantity > rest) {
+            throw new BadRequestException(
+              `「${line.productName} ${line.color}/${line.size}」最多还能发 ${rest} 件`,
+            );
+          }
+          updates.push({ id: line.id, quantity: p.quantity });
+          total += p.quantity;
         }
-        if (line.refundedAt) {
-          throw new BadRequestException(
-            `「${line.productName} ${line.color}/${line.size}」缺货已退款，不再发货`,
-          );
+        if (!total) {
+          throw new BadRequestException('没有可发货的款式（该单已全部发完）');
         }
-        if (seen.has(p.itemId)) {
-          throw new BadRequestException(
-            `「${line.productName} ${line.color}/${line.size}」重复勾选，请合并数量`,
-          );
+        for (const u of updates) {
+          await tx.salesOrderItem.update({
+            where: { id: u.id },
+            data: { shippedQty: { increment: u.quantity } },
+          });
         }
-        seen.add(p.itemId);
-        const rest = remainingOf(line);
-        if (p.quantity > rest) {
-          throw new BadRequestException(
-            `「${line.productName} ${line.color}/${line.size}」最多还能发 ${rest} 件`,
-          );
-        }
-      }
-      await this.prisma.$transaction(
-        plan.map((p) =>
-          this.prisma.salesOrderItem.update({
-            where: { id: p.itemId },
-            data: { shippedQty: { increment: p.quantity } },
-          }),
-        ),
-      );
-    }
+        shippedTotal = total;
+      },
+      { timeout: 20000 },
+    );
 
     const receiverSnapshot = JSON.stringify({
       name: order.receiverName,
@@ -411,6 +430,53 @@ export class ShipmentsService {
     }
 
     return this.detail(orderId);
+  }
+
+  /**
+   * 为无明细旧单/CSV 单物化一条明细（必须在发货事务内调用）：
+   * 款色码数量与代发价取主表快照，成本优先按主表 productId、否则按款名查商品档案，
+   * 未匹配档案时成本为 0 且不关联商品；shippedQty 从 0 开始。
+   */
+  private async materializeLegacyItem(
+    tx: Prisma.TransactionClient,
+    order: {
+      id: number;
+      productId: number | null;
+      productName: string;
+      color: string;
+      size: string;
+      quantity: number;
+      dropshipPrice: number;
+    },
+  ) {
+    if (!Number.isInteger(order.quantity) || order.quantity < 1) {
+      throw new BadRequestException('旧订单数量异常，无法生成发货明细');
+    }
+    let product = null;
+    if (order.productId) {
+      product = await tx.product.findUnique({
+        where: { id: order.productId },
+      });
+    }
+    if (!product && order.productName) {
+      product = await tx.product.findUnique({
+        where: { name: order.productName },
+      });
+    }
+    return tx.salesOrderItem.create({
+      data: {
+        orderId: order.id,
+        productId: product?.id ?? null,
+        productName: order.productName,
+        color: order.color,
+        size: order.size,
+        quantity: order.quantity,
+        shippedQty: 0,
+        dropshipPrice: order.dropshipPrice,
+        costPrice: product?.costPrice ?? 0,
+        sortOrder: 0,
+      },
+    });
   }
 
   /** 已把运单通知客户 */

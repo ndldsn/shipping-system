@@ -30,8 +30,12 @@ export class ShipChecklistDto {
 
 /** 部分发货：逐款勾选要发的款式与件数 */
 export class ShipLineDto {
+  /**
+   * 明细行 ID。真实明细自增 id 从 1 开始；
+   * 无明细旧单/CSV 单前端以合成 itemId:0 占位，服务层在首次发货物化唯一明细后映射到该行。
+   */
   @IsInt()
-  @Min(1)
+  @Min(0)
   itemId: number;
 
   @IsInt()

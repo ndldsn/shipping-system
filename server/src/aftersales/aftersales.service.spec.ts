@@ -142,10 +142,11 @@ afterAll(async () => {
 beforeEach(async () => {
   await prisma.$executeRawUnsafe('DROP TRIGGER IF EXISTS fail_open_log');
   await prisma.$executeRawUnsafe('DROP TRIGGER IF EXISTS fail_close_log');
-  await prisma.orderLog.deleteMany();
-  await prisma.aftersale.deleteMany();
-  await prisma.revisit.deleteMany();
-  await prisma.salesOrder.deleteMany();
+    await prisma.orderLog.deleteMany();
+    await prisma.aftersale.deleteMany();
+    await prisma.revisit.deleteMany();
+    await prisma.logisticsLeg.deleteMany();
+    await prisma.salesOrder.deleteMany();
   await prisma.setting.deleteMany();
 });
 
@@ -373,35 +374,107 @@ describe('AftersalesService 退款不变量', () => {
     expect(updated.refundedAt?.getTime()).toBe(refundedAt!.getTime());
   });
 
-  it('REFUNDED 容差≤0.01：少退 1 分可结案并按实退累计，多退 1 分被拒且无部分修改', async () => {
-    const toleranceOrder = await createOrder();
-    const toleranceTicket = await createTicket(toleranceOrder.id);
-    const closed = await service.close(
-      toleranceTicket.id,
-      { result: 'REFUNDED', refundAmount: 99.99 },
-      'tester',
-    );
-    expect(closed.result).toBe('REFUNDED');
-    expect(closed.refundAmount).toBe(99.99);
-    const toleranceUpdated = await prisma.salesOrder.findUniqueOrThrow({
-      where: { id: toleranceOrder.id },
-    });
-    expect(toleranceUpdated.status).toBe('REFUNDED');
-    expect(toleranceUpdated.refundType).toBe('FULL');
-    expect(toleranceUpdated.refundAmount).toBe(99.99);
+  it.each([99.99, 100.01])(
+    'REFUNDED 必须分厘不差结清剩余：100 元订单填 %s 被拒且无部分修改',
+    async (amount) => {
+      const order = await createOrder();
+      const ticket = await createTicket(order.id);
+      const before = await snapshot(order.id);
+      const message = await expectBadRequest(
+        service.close(ticket.id, { result: 'REFUNDED', refundAmount: amount }, 'tester'),
+      );
+      expect(message).toMatch(/剩余可退/);
+      expect(message).toContain('100.00');
+      const after = await snapshot(order.id);
+      expect(after).toEqual(before);
+      expect(after.order.status).toBe('AFTER_SALE');
+      expect(after.order.refundAmount).toBeNull();
+      expect(after.order.refundType).toBeNull();
+      expect(after.order.refundedAt).toBeNull();
+    },
+  );
 
-    const overOrder = await createOrder();
-    const overTicket = await createTicket(overOrder.id);
-    const before = await snapshot(overOrder.id);
+  it('已有部分退款 30 后，REFUNDED 少退 1 分（69.99）被拒，须结清剩余 70', async () => {
+    const order = await createOrder();
+    const firstTicket = await createTicket(order.id);
+    await service.close(firstTicket.id, { result: 'PARTIAL_REFUND', refundAmount: 30 }, 'tester');
+    const secondTicket = await createTicket(order.id);
+    const before = await snapshot(order.id);
+    const amount = 69.99;
     const message = await expectBadRequest(
-      service.close(overTicket.id, { result: 'REFUNDED', refundAmount: 100.01 }, 'tester'),
+      service.close(secondTicket.id, { result: 'REFUNDED', refundAmount: amount }, 'tester'),
     );
     expect(message).toMatch(/剩余可退/);
-    expect(message).toContain('100.00');
-    const after = await snapshot(overOrder.id);
+    expect(message).toContain('70.00');
+    expect(await snapshot(order.id)).toEqual(before);
+  });
+
+  it('100 元订单序列 80 → 部分 20（拒绝）→ 部分 19.99 → 部分 0.01（拒绝）→ 全额 0.01：累计始终 ≤100 且最终结清', async () => {
+    const order = await createOrder();
+    const firstTicket = await createTicket(order.id);
+    await service.close(firstTicket.id, { result: 'PARTIAL_REFUND', refundAmount: 80 }, 'tester');
+    let current = await prisma.salesOrder.findUniqueOrThrow({ where: { id: order.id } });
+    expect(current.refundAmount).toBe(80);
+    expect(current.status).toBe('STALL_PREPARING');
+
+    const secondTicket = await createTicket(order.id);
+    const equalMessage = await expectBadRequest(
+      service.close(secondTicket.id, { result: 'PARTIAL_REFUND', refundAmount: 20 }, 'tester'),
+    );
+    expect(equalMessage).toMatch(/剩余可退/);
+    expect(equalMessage).toContain('20.00');
+    current = await prisma.salesOrder.findUniqueOrThrow({ where: { id: order.id } });
+    expect(current.refundAmount).toBe(80);
+    expect(current.status).toBe('AFTER_SALE');
+
+    const second = await service.close(
+      secondTicket.id,
+      { result: 'PARTIAL_REFUND', refundAmount: 19.99 },
+      'tester',
+    );
+    expect(second.refundAmount).toBe(19.99);
+    current = await prisma.salesOrder.findUniqueOrThrow({ where: { id: order.id } });
+    expect(current.refundAmount).toBe(99.99);
+    expect(current.refundType).toBe('PARTIAL');
+    expect(current.status).toBe('STALL_PREPARING');
+
+    const thirdTicket = await createTicket(order.id);
+    const centPartialMessage = await expectBadRequest(
+      service.close(thirdTicket.id, { result: 'PARTIAL_REFUND', refundAmount: 0.01 }, 'tester'),
+    );
+    expect(centPartialMessage).toMatch(/剩余可退/);
+    expect(centPartialMessage).toContain('0.01');
+    current = await prisma.salesOrder.findUniqueOrThrow({ where: { id: order.id } });
+    expect(current.refundAmount).toBe(99.99);
+    expect(current.status).toBe('AFTER_SALE');
+
+    const third = await service.close(
+      thirdTicket.id,
+      { result: 'REFUNDED', refundAmount: 0.01 },
+      'tester',
+    );
+    expect(third.result).toBe('REFUNDED');
+    expect(third.refundAmount).toBe(0.01);
+    current = await prisma.salesOrder.findUniqueOrThrow({ where: { id: order.id } });
+    expect(current.refundAmount).toBe(100);
+    expect(current.refundType).toBe('FULL');
+    expect(current.status).toBe('REFUNDED');
+    expect(current.refundAmount!).toBeLessThanOrEqual(100.01);
+  });
+
+  it('历史已超退数据（报价 100 已退 160）拒绝任何再次退款，累计不再增长', async () => {
+    const order = await createOrder({ refundAmount: 160, refundType: 'PARTIAL', refundedAt: new Date() });
+    const ticket = await createTicket(order.id);
+    const before = await snapshot(order.id);
+    const message = await expectBadRequest(
+      service.close(ticket.id, { result: 'PARTIAL_REFUND', refundAmount: 0.01 }, 'tester'),
+    );
+    expect(message).toMatch(/剩余可退/);
+    expect(message).toContain('0.00');
+    const after = await snapshot(order.id);
     expect(after).toEqual(before);
+    expect(after.order.refundAmount).toBe(160);
     expect(after.order.status).toBe('AFTER_SALE');
-    expect(after.order.refundAmount).toBeNull();
   });
 
   it('重复关闭已关闭售后单被拒，不重复累计退款也不重复写关闭日志', async () => {
@@ -452,7 +525,7 @@ describe('AftersalesService 状态恢复与入口', () => {
     expect(await prisma.orderLog.count({ where: { orderId: order.id, toStatus: 'RECEIVED' } })).toBe(0);
   });
 
-  it('历史前态 QC_FAILED 开售后删除：回到 STALL_PREPARING', async () => {
+  it('历史前态 QC_FAILED 开售后删除：恢复 QC_FAILED', async () => {
     const order = await createOrder({ status: 'QC_FAILED' });
     const ticket = await createTicket(order.id);
     expect((await prisma.salesOrder.findUniqueOrThrow({ where: { id: order.id } })).status).toBe(
@@ -461,14 +534,14 @@ describe('AftersalesService 状态恢复与入口', () => {
 
     await service.remove(ticket.id, 'tester');
     const updated = await prisma.salesOrder.findUniqueOrThrow({ where: { id: order.id } });
-    expect(updated.status).toBe('STALL_PREPARING');
+    expect(updated.status).toBe('QC_FAILED');
     const deleteLog = await prisma.orderLog.findFirstOrThrow({
       where: { orderId: order.id, action: 'AFTERSALE_DELETE' },
     });
-    expect(deleteLog).toMatchObject({ fromStatus: 'AFTER_SALE', toStatus: 'STALL_PREPARING' });
+    expect(deleteLog).toMatchObject({ fromStatus: 'AFTER_SALE', toStatus: 'QC_FAILED' });
   });
 
-  it('已发货前态关闭非退款售后：回到 RECEIVED', async () => {
+  it('已发货前态 SHIPPED 关闭 EXCHANGED：恢复 SHIPPED，不伪造已签收', async () => {
     const order = await createOrder({ status: 'SHIPPED' });
     await seedLog(order.id, 'SHIP', 'STALL_PREPARING', 'SHIPPED');
     const ticket = await createTicket(order.id);
@@ -476,14 +549,14 @@ describe('AftersalesService 状态恢复与入口', () => {
     expect(closed.status).toBe('CLOSED');
     expect(closed.result).toBe('EXCHANGED');
     const updated = await prisma.salesOrder.findUniqueOrThrow({ where: { id: order.id } });
-    expect(updated.status).toBe('RECEIVED');
+    expect(updated.status).toBe('SHIPPED');
     expect(updated.refundAmount).toBeNull();
     expect(updated.refundType).toBeNull();
     expect(updated.refundedAt).toBeNull();
     const closeLog = await prisma.orderLog.findFirstOrThrow({
       where: { orderId: order.id, action: 'AFTERSALE_CLOSE' },
     });
-    expect(closeLog).toMatchObject({ fromStatus: 'AFTER_SALE', toStatus: 'RECEIVED' });
+    expect(closeLog).toMatchObject({ fromStatus: 'AFTER_SALE', toStatus: 'SHIPPED' });
   });
 
   it.each(['EXCHANGED', 'RESENT', 'REJECTED'])(
@@ -509,8 +582,8 @@ describe('AftersalesService 状态恢复与入口', () => {
     },
   );
 
-  it.each(['RECEIVED', 'LOGISTICS_EXCEPTION', 'PARTIALLY_SHIPPED'])(
-    '已交货前态 %s 可开售后，部分退款关闭后回到 RECEIVED',
+  it.each(['SHIPPED', 'RECEIVED', 'LOGISTICS_EXCEPTION', 'PARTIALLY_SHIPPED'])(
+    '已交货前态 %s 可开售后，部分退款关闭后恢复该真实前态',
     async (status) => {
       const order = await createOrder({ status });
       await seedLog(order.id, 'SHIP', 'STALL_PREPARING', 'PARTIALLY_SHIPPED');
@@ -528,14 +601,14 @@ describe('AftersalesService 状态恢复与入口', () => {
       expect(closed.result).toBe('PARTIAL_REFUND');
       expect(closed.refundAmount).toBe(10);
       const updated = await prisma.salesOrder.findUniqueOrThrow({ where: { id: order.id } });
-      expect(updated.status).toBe('RECEIVED');
+      expect(updated.status).toBe(status);
       expect(updated.refundAmount).toBe(10);
       expect(updated.refundType).toBe('PARTIAL');
       expect(updated.refundedAt).toBeInstanceOf(Date);
       const closeLog = await prisma.orderLog.findFirstOrThrow({
         where: { orderId: order.id, action: 'AFTERSALE_CLOSE' },
       });
-      expect(closeLog).toMatchObject({ fromStatus: 'AFTER_SALE', toStatus: 'RECEIVED' });
+      expect(closeLog).toMatchObject({ fromStatus: 'AFTER_SALE', toStatus: status });
     },
   );
 
@@ -597,33 +670,109 @@ describe('AftersalesService 状态恢复与入口', () => {
     expect(deleteLog).toMatchObject({ fromStatus: 'AFTER_SALE', toStatus: 'STALL_PREPARING' });
   });
 
+  it('历史日志缺失 fromStatus：整单撤回后再次真实发货的 SHIP 有效，关闭后回 RECEIVED', async () => {
+    const order = await createOrder({ status: 'AFTER_SALE' });
+    await seedLog(order.id, 'SHIP', 'STALL_PREPARING', 'SHIPPED', '第一次发货');
+    await seedLog(order.id, 'UNSHIP', 'SHIPPED', 'STALL_PREPARING', '整单撤回');
+    await seedLog(order.id, 'SHIP', 'STALL_PREPARING', 'SHIPPED', '第二次发货');
+    await seedLog(order.id, 'AFTERSALE_OPEN', null, 'AFTER_SALE', '历史开单日志缺前态');
+    const legacyTicket = await prisma.aftersale.create({
+      data: {
+        aftersaleNo: 'SH00009101',
+        orderId: order.id,
+        type: 'RETURN',
+        reason: '历史售后',
+        status: 'OPEN',
+      },
+    });
+    await service.close(legacyTicket.id, { result: 'EXCHANGED' }, 'tester');
+    const updated = await prisma.salesOrder.findUniqueOrThrow({ where: { id: order.id } });
+    expect(updated.status).toBe('RECEIVED');
+    const closeLog = await prisma.orderLog.findFirstOrThrow({
+      where: { orderId: order.id, action: 'AFTERSALE_CLOSE' },
+    });
+    expect(closeLog).toMatchObject({ fromStatus: 'AFTER_SALE', toStatus: 'RECEIVED' });
+  });
+
+  it('历史日志缺失 fromStatus：只有已整单撤回的 SHIP（物流已作废）时关闭回 STALL_PREPARING', async () => {
+    const order = await createOrder({ status: 'AFTER_SALE' });
+    await seedLog(order.id, 'SHIP', 'STALL_PREPARING', 'PARTIALLY_SHIPPED', '曾经部分发货');
+    await seedLog(order.id, 'UNSHIP', 'PARTIALLY_SHIPPED', 'STALL_PREPARING', '整单撤回');
+    await seedLog(order.id, 'AFTERSALE_OPEN', null, 'AFTER_SALE', '历史开单日志缺前态');
+    const cancelledLeg = await prisma.logisticsLeg.create({
+      data: { orderId: order.id, legType: 'outbound', status: 'CANCELLED' },
+    });
+    const legacyTicket = await prisma.aftersale.create({
+      data: {
+        aftersaleNo: 'SH00009102',
+        orderId: order.id,
+        type: 'RETURN',
+        reason: '历史售后',
+        status: 'HANDLING',
+      },
+    });
+    await service.close(legacyTicket.id, { result: 'PARTIAL_REFUND', refundAmount: 10 }, 'tester');
+    const updated = await prisma.salesOrder.findUniqueOrThrow({ where: { id: order.id } });
+    expect(updated.status).toBe('STALL_PREPARING');
+    expect(updated.refundAmount).toBe(10);
+    expect(cancelledLeg.status).toBe('CANCELLED');
+    const closeLog = await prisma.orderLog.findFirstOrThrow({
+      where: { orderId: order.id, action: 'AFTERSALE_CLOSE' },
+    });
+    expect(closeLog).toMatchObject({ fromStatus: 'AFTER_SALE', toStatus: 'STALL_PREPARING' });
+  });
+
+  it('历史日志缺失 fromStatus 且无 SHIP 日志：仍有效的对客物流兜底判为已交货，回 RECEIVED', async () => {
+    const order = await createOrder({ status: 'AFTER_SALE' });
+    await seedLog(order.id, 'AFTERSALE_OPEN', null, 'AFTER_SALE', '历史开单日志缺前态');
+    await prisma.logisticsLeg.create({
+      data: { orderId: order.id, legType: 'outbound', status: 'SHIPPED' },
+    });
+    const legacyTicket = await prisma.aftersale.create({
+      data: {
+        aftersaleNo: 'SH00009103',
+        orderId: order.id,
+        type: 'RETURN',
+        reason: '历史售后',
+        status: 'OPEN',
+      },
+    });
+    await service.close(legacyTicket.id, { result: 'REJECTED' }, 'tester');
+    const updated = await prisma.salesOrder.findUniqueOrThrow({ where: { id: order.id } });
+    expect(updated.status).toBe('RECEIVED');
+    const closeLog = await prisma.orderLog.findFirstOrThrow({
+      where: { orderId: order.id, action: 'AFTERSALE_CLOSE' },
+    });
+    expect(closeLog).toMatchObject({ fromStatus: 'AFTER_SALE', toStatus: 'RECEIVED' });
+  });
+
   it.each(['SHIPPED', 'RECEIVED', 'PARTIALLY_SHIPPED', 'LOGISTICS_EXCEPTION'])(
-    '删除已交货前态 %s 的未关闭售后单：回到 RECEIVED',
+    '删除已交货前态 %s 的未关闭售后单：恢复该真实前态',
     async (status) => {
       const order = await createOrder({ status });
       await seedLog(order.id, 'SHIP', 'STALL_PREPARING', 'SHIPPED');
       const ticket = await createTicket(order.id);
       await service.remove(ticket.id, 'tester');
       const updated = await prisma.salesOrder.findUniqueOrThrow({ where: { id: order.id } });
-      expect(updated.status).toBe('RECEIVED');
+      expect(updated.status).toBe(status);
       const deleteLog = await prisma.orderLog.findFirstOrThrow({
         where: { orderId: order.id, action: 'AFTERSALE_DELETE' },
       });
-      expect(deleteLog).toMatchObject({ fromStatus: 'AFTER_SALE', toStatus: 'RECEIVED' });
+      expect(deleteLog).toMatchObject({ fromStatus: 'AFTER_SALE', toStatus: status });
     },
   );
 
-  it('历史前态 QC_FAILED 非退款关闭：回到 STALL_PREPARING 而不是 RECEIVED', async () => {
+  it('历史前态 QC_FAILED 非退款关闭：恢复 QC_FAILED 而不是 RECEIVED', async () => {
     const order = await createOrder({ status: 'QC_FAILED' });
     const ticket = await createTicket(order.id);
     const closed = await service.close(ticket.id, { result: 'REJECTED' }, 'tester');
     expect(closed.result).toBe('REJECTED');
     const updated = await prisma.salesOrder.findUniqueOrThrow({ where: { id: order.id } });
-    expect(updated.status).toBe('STALL_PREPARING');
+    expect(updated.status).toBe('QC_FAILED');
     const closeLog = await prisma.orderLog.findFirstOrThrow({
       where: { orderId: order.id, action: 'AFTERSALE_CLOSE' },
     });
-    expect(closeLog).toMatchObject({ fromStatus: 'AFTER_SALE', toStatus: 'STALL_PREPARING' });
+    expect(closeLog).toMatchObject({ fromStatus: 'AFTER_SALE', toStatus: 'QC_FAILED' });
   });
 });
 
@@ -788,5 +937,73 @@ describe('AftersalesService 事务原子性与并发', () => {
     expect(closeLogs[0].operator).toBe(row.handledBy);
     expect(closeLogs[0].note).toContain('¥80');
     expect(logs.filter((l) => l.action === 'AFTERSALE_OPEN')).toHaveLength(1);
+  });
+});
+
+describe('AftersalesService 并发竞态加固', () => {
+  it('同一订单两张历史未关闭售后并发各退 60：只成功一次，累计不超过报价', async () => {
+    const order = await createOrder();
+    const ticketA = await prisma.aftersale.create({
+      data: { aftersaleNo: 'SH00009001', orderId: order.id, type: 'RETURN', reason: 'A', status: 'OPEN' },
+    });
+    const ticketB = await prisma.aftersale.create({
+      data: { aftersaleNo: 'SH00009002', orderId: order.id, type: 'RETURN', reason: 'B', status: 'OPEN' },
+    });
+    await prisma.salesOrder.update({ where: { id: order.id }, data: { status: 'AFTER_SALE' } });
+    const results = await Promise.allSettled([
+      service.close(ticketA.id, { result: 'PARTIAL_REFUND', refundAmount: 60 }, 'alice'),
+      service.close(ticketB.id, { result: 'PARTIAL_REFUND', refundAmount: 60 }, 'bob'),
+    ]);
+    expect(results.filter((r) => r.status === 'fulfilled')).toHaveLength(1);
+    expect(results.filter((r) => r.status === 'rejected')).toHaveLength(1);
+    const updated = await prisma.salesOrder.findUniqueOrThrow({ where: { id: order.id } });
+    const rows = await prisma.aftersale.findMany({ where: { orderId: order.id }, orderBy: { id: 'asc' } });
+    expect(updated.refundAmount).toBe(60);
+    expect(updated.status).toBe('STALL_PREPARING');
+    expect(rows.filter((r) => r.status === 'CLOSED')).toHaveLength(1);
+    expect(await prisma.orderLog.count({ where: { orderId: order.id, action: 'AFTERSALE_CLOSE' } })).toBe(1);
+  });
+
+  it('同一订单并发创建两张售后：只建一张，不产生两个进行中售后单', async () => {
+    const order = await createOrder();
+    const results = await Promise.allSettled([createTicket(order.id), createTicket(order.id)]);
+    const rows = await prisma.aftersale.findMany({ where: { orderId: order.id } });
+    expect(results.filter((r) => r.status === 'fulfilled')).toHaveLength(1);
+    expect(results.filter((r) => r.status === 'rejected')).toHaveLength(1);
+    expect(rows.length).toBe(1);
+    expect(await prisma.orderLog.count({ where: { orderId: order.id, action: 'AFTERSALE_OPEN' } })).toBe(1);
+  });
+
+  it('并发删除同一售后单只成功一次', async () => {
+    const order = await createOrder();
+    const ticket = await createTicket(order.id);
+    const results = await Promise.allSettled([service.remove(ticket.id, 'a'), service.remove(ticket.id, 'b')]);
+    expect(results.filter((r) => r.status === 'fulfilled')).toHaveLength(1);
+    const updated = await prisma.salesOrder.findUniqueOrThrow({ where: { id: order.id } });
+    expect(updated.status).toBe('STALL_PREPARING');
+    expect(await prisma.orderLog.count({ where: { orderId: order.id, action: 'AFTERSALE_DELETE' } })).toBe(1);
+  });
+
+  it('并发关闭与删除同一售后单只成功一次，状态/退款/日志一致', async () => {
+    const order = await createOrder();
+    const ticket = await createTicket(order.id);
+    const results = await Promise.allSettled([service.close(ticket.id, { result: 'PARTIAL_REFUND', refundAmount: 30 }, 'a'), service.remove(ticket.id, 'b')]);
+    expect(results.filter((r) => r.status === 'fulfilled')).toHaveLength(1);
+    const updated = await prisma.salesOrder.findUniqueOrThrow({ where: { id: order.id } });
+    const row = await prisma.aftersale.findUnique({ where: { id: ticket.id } });
+    const logs = await prisma.orderLog.findMany({ where: { orderId: order.id } });
+    const terminal = logs.filter((l) => l.action === 'AFTERSALE_CLOSE' || l.action === 'AFTERSALE_DELETE');
+    expect(terminal).toHaveLength(1);
+    if (results[0].status === 'fulfilled') {
+      expect(updated.status).toBe('STALL_PREPARING');
+      expect(updated.refundAmount).toBe(30);
+      expect(row).toMatchObject({ status: 'CLOSED', result: 'PARTIAL_REFUND', refundAmount: 30 });
+      expect(terminal[0].action).toBe('AFTERSALE_CLOSE');
+    } else {
+      expect(updated.status).toBe('STALL_PREPARING');
+      expect(updated.refundAmount).toBeNull();
+      expect(row).toBeNull();
+      expect(terminal[0].action).toBe('AFTERSALE_DELETE');
+    }
   });
 });

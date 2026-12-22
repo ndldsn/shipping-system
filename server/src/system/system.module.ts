@@ -1,8 +1,10 @@
 import {
   BadRequestException,
   Body,
+  ConflictException,
   Controller,
   Get,
+  InternalServerErrorException,
   Module,
   Param,
   Post,
@@ -15,12 +17,28 @@ import {
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { FileInterceptor } from '@nestjs/platform-express';
+import { PrismaClient } from '@prisma/client';
 import { Type } from 'class-transformer';
 import { IsInt, IsOptional, IsString, MaxLength, Min } from 'class-validator';
+import { randomUUID } from 'node:crypto';
 import type { Response } from 'express';
-import { copyFileSync, createReadStream, existsSync, writeFileSync } from 'fs';
-import { memoryStorage } from 'multer';
-import { isAbsolute, join, resolve } from 'path';
+import {
+  closeSync,
+  copyFileSync,
+  createReadStream,
+  existsSync,
+  fsyncSync,
+  mkdirSync,
+  openSync,
+  readSync,
+  readdirSync,
+  renameSync,
+  rmSync,
+  statSync,
+} from 'node:fs';
+import { diskStorage } from 'multer';
+import { tmpdir } from 'node:os';
+import { basename, dirname, extname, isAbsolute, join, resolve } from 'node:path';
 import { JwtAuthGuard } from '../auth/jwt-auth.guard.js';
 import { PrismaService } from '../prisma/prisma.service.js';
 import { ORDER_STATUS_LABEL, OrderStatus } from '../shared/order-state/order-status.js';
@@ -74,6 +92,136 @@ function resolveDbPath(config: ConfigService): string {
   return resolve(prismaDir, url);
 }
 
+/** 恢复上传文件的临时落盘目录（磁盘暂存，避免 200MB 读入内存） */
+const RESTORE_TMP_DIR = join(tmpdir(), 'shipping-system-restore');
+/** 恢复前自动生成的时间戳备份保留份数（保留最近 N 份） */
+const BACKUP_KEEP_COUNT = 5;
+/** 时间戳快照文件名：shipping-<yyyymmdd-HHmmss>(-N).db */
+const SNAPSHOT_NAME_RE = /^shipping-\d{8}-\d{6}(?:-\d+)?\.db$/;
+/** 必须存在的关键表：缺任一表说明不是本系统的完整库，恢复前直接拒绝 */
+const CRITICAL_TABLES = ['User', 'SalesOrder', 'SalesOrderItem', 'PickupRecord'] as const;
+/** 统一前后端口径的恢复成功说明：连接已在服务内重建，无需重启容器 */
+const RESTORE_NOTE = '恢复成功，数据库连接已重建，无需重启容器';
+
+function pad2(n: number): string {
+  return String(n).padStart(2, '0');
+}
+
+/** 本地时间戳 yyyymmdd-HHmmss（备份文件名/下载文件名共用） */
+function backupStamp(d = new Date()): string {
+  return `${d.getFullYear()}${pad2(d.getMonth() + 1)}${pad2(d.getDate())}-${pad2(d.getHours())}${pad2(d.getMinutes())}${pad2(d.getSeconds())}`;
+}
+
+/** 备份目录：与当前库同级的 backups/（data/dev.db → data/backups） */
+function backupsDirOf(dbPath: string): string {
+  return join(dirname(dbPath), 'backups');
+}
+
+/** 生成不冲突的时间戳快照路径（同一秒内多次备份追加 -1、-2…） */
+function nextSnapshotPath(backupsDir: string): string {
+  const base = `shipping-${backupStamp()}`;
+  let name = `${base}.db`;
+  let n = 1;
+  while (existsSync(join(backupsDir, name))) {
+    name = `${base}-${n}.db`;
+    n += 1;
+  }
+  return join(backupsDir, name);
+}
+
+/** Prisma 的 SQLite file: URL 形式（Windows 反斜杠转正斜杠） */
+function sqliteFileUrl(p: string): string {
+  return `file:${p.replace(/\\/g, '/')}`;
+}
+
+/** SQLite 字面量路径（VACUUM INTO 不能用参数绑定） */
+function sqliteLiteral(p: string): string {
+  return `'${p.replace(/'/g, "''").replace(/\\/g, '/')}'`;
+}
+
+/** 读取文件前 16 字节，校验 SQLite 文件头（不整库读入内存） */
+function hasSqliteHeader(filePath: string): boolean {
+  let fd: number | undefined;
+  try {
+    fd = openSync(filePath, 'r');
+    const buf = Buffer.alloc(16);
+    const n = readSync(fd, buf, 0, 16, 0);
+    return n === 16 && buf.toString('utf8').startsWith('SQLite format 3');
+  } catch {
+    return false;
+  } finally {
+    if (fd !== undefined) closeSync(fd);
+  }
+}
+
+async function integrityCheckOk(client: PrismaClient): Promise<boolean> {
+  try {
+    const rows = await client.$queryRawUnsafe<Array<{ integrity_check?: string }>>(
+      `PRAGMA integrity_check`,
+    );
+    return rows.length === 1 && rows[0]?.integrity_check === 'ok';
+  } catch {
+    return false;
+  }
+}
+
+async function listTables(client: PrismaClient): Promise<string[]> {
+  const rows = await client.$queryRawUnsafe<Array<{ name: string }>>(
+    `SELECT name FROM sqlite_master WHERE type = 'table'`,
+  );
+  return rows.map((r) => r.name);
+}
+
+/**
+ * 恢复前校验上传库（独立只读连接，不触碰当前活动库）：
+ * 1) PRAGMA integrity_check 必须返回 ok；2) 关键表必须齐全。
+ * 任一项失败抛 BadRequestException（→ 400），原库不受影响。
+ */
+async function inspectRestoreCandidate(filePath: string): Promise<void> {
+  const probe = new PrismaClient({ datasources: { db: { url: sqliteFileUrl(filePath) } } });
+  try {
+    await probe.$connect();
+    if (!(await integrityCheckOk(probe))) {
+      throw new BadRequestException(
+        '数据库完整性校验失败（PRAGMA integrity_check 未通过），文件可能已损坏或被截断',
+      );
+    }
+    const tables = await listTables(probe);
+    const missing = CRITICAL_TABLES.filter((t) => !tables.includes(t));
+    if (missing.length) {
+      throw new BadRequestException(
+        `数据库缺少关键表：${missing.join('、')}，请确认上传的是本系统的完整数据库备份`,
+      );
+    }
+  } catch (error) {
+    if (error instanceof BadRequestException) throw error;
+    throw new BadRequestException(
+      `数据库完整性校验失败（无法作为 SQLite 打开或读取）：${error instanceof Error ? error.message : String(error)}`,
+    );
+  } finally {
+    await probe.$disconnect().catch(() => undefined);
+  }
+}
+
+/** 清理旧快照：按文件修改时间保留最近 BACKUP_KEEP_COUNT 份 */
+function pruneSnapshots(backupsDir: string): void {
+  if (!existsSync(backupsDir)) return;
+  const entries = readdirSync(backupsDir)
+    .filter((f) => SNAPSHOT_NAME_RE.test(f))
+    .map((f) => ({ f, mtime: statSync(join(backupsDir, f)).mtimeMs }))
+    .sort((a, b) => a.mtime - b.mtime || a.f.localeCompare(b.f));
+  for (const old of entries.slice(0, Math.max(0, entries.length - BACKUP_KEEP_COUNT))) {
+    rmSync(join(backupsDir, old.f), { force: true });
+  }
+}
+
+/** 删除 SQLite 旁路文件（-wal/-shm/-journal）：换库前旧库已快照且连接已断开 */
+function removeSqliteSidecars(dbPath: string): void {
+  for (const suffix of ['-wal', '-shm', '-journal']) {
+    rmSync(`${dbPath}${suffix}`, { force: true });
+  }
+}
+
 function csvEscape(v: unknown): string {
   if (v === null || v === undefined) return '';
   const s = String(v);
@@ -89,6 +237,9 @@ function toCsv(headers: string[], rows: unknown[][]): string {
 @UseGuards(JwtAuthGuard)
 @Controller('system')
 export class SystemController {
+  /** 恢复互斥锁：同一时刻只允许一个 restore 进行，其余返回 409 */
+  private restoreInProgress = false;
+
   constructor(
     private readonly prisma: PrismaService,
     private readonly config: ConfigService,
@@ -298,29 +449,58 @@ export class SystemController {
     res.send(csv);
   }
 
+  /**
+   * 备份数据库：用 SQLite `VACUUM INTO` 生成一致性时间点快照后流式下载，
+   * 不再直接读取正在写入的活动库文件；快照临时文件在响应结束/出错后清理。
+   */
   @Get('backup')
-  backup(@Res() res: Response) {
+  async backup(@Res() res: Response) {
     const dbPath = resolveDbPath(this.config);
     if (!existsSync(dbPath)) {
       throw new BadRequestException(`数据库文件不存在: ${dbPath}`);
     }
-    const stamp = new Date().toISOString().replace(/[:T]/g, '-').slice(0, 19);
-    res.setHeader('Content-Type', 'application/octet-stream');
-    res.setHeader(
-      'Content-Disposition',
-      `attachment; filename="shipping-backup-${stamp}.db"`,
-    );
-    createReadStream(dbPath).pipe(res);
+    const tmpDir = join(tmpdir(), 'shipping-system-backup');
+    mkdirSync(tmpDir, { recursive: true });
+    const snapPath = join(tmpDir, `snapshot-${randomUUID()}.db`);
+    try {
+      await this.prisma.$executeRawUnsafe(`VACUUM INTO ${sqliteLiteral(snapPath)}`);
+      const filename = `shipping-backup-${backupStamp()}.db`;
+      res.setHeader('Content-Type', 'application/octet-stream');
+      res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
+      await new Promise<void>((resolvePromise, reject) => {
+        const stream = createReadStream(snapPath);
+        stream.on('error', reject);
+        res.on('finish', () => resolvePromise());
+        res.on('error', reject);
+        stream.pipe(res);
+      });
+    } finally {
+      rmSync(snapPath, { force: true });
+    }
   }
 
   /**
-   * 恢复数据库：上传 .db 文件，校验 SQLite 头后覆盖当前库。
-   * 覆盖前自动备份当前库为 xxx.db.bak。注意：Prisma 持有旧文件句柄，需重启容器后新库才完全生效。
+   * 恢复数据库：上传 .db 文件先落盘到系统临时目录（不整库读入内存），
+   * 预校验（SQLite 头 → PRAGMA integrity_check → 关键表齐全）通过后才动当前库；
+   * 恢复前用 VACUUM INTO 生成 data/backups/shipping-<时间戳>.db（保留最近 5 份）；
+   * 写入 dev.db.new → fsync → 断开 Prisma → 原子 rename 替换 → 重连 → 结构校验；
+   * 校验失败自动用恢复前快照回滚，原库数据保持完整。并发恢复请求返回 409。
    */
   @Post('restore')
   @UseInterceptors(
     FileInterceptor('file', {
-      storage: memoryStorage(),
+      storage: diskStorage({
+        destination: (_req, _file, cb) => {
+          mkdirSync(RESTORE_TMP_DIR, { recursive: true });
+          cb(null, RESTORE_TMP_DIR);
+        },
+        filename: (_req, file, cb) => {
+          cb(
+            null,
+            `restore-${Date.now()}-${randomUUID()}${extname(file.originalname).toLowerCase() || '.db'}`,
+          );
+        },
+      }),
       limits: { fileSize: 200 * 1024 * 1024 },
       fileFilter: (_req, file, cb) => {
         if (!file.originalname.toLowerCase().endsWith('.db')) {
@@ -333,24 +513,112 @@ export class SystemController {
   )
   async restore(@UploadedFile() file?: Express.Multer.File) {
     if (!file) throw new BadRequestException('未收到文件');
-    // 校验 SQLite 文件头：前 16 字节应为 "SQLite format 3\0"
-    const header = file.buffer.subarray(0, 16).toString('utf8');
-    if (!header.startsWith('SQLite format 3')) {
-      throw new BadRequestException('文件不是有效的 SQLite 数据库');
+    const uploadedPath = file.path;
+    if (this.restoreInProgress) {
+      rmSync(uploadedPath, { force: true });
+      throw new ConflictException('恢复进行中，请稍后再试');
     }
+    this.restoreInProgress = true;
+
     const dbPath = resolveDbPath(this.config);
-    // 覆盖前先备份当前库
-    if (existsSync(dbPath)) {
-      copyFileSync(dbPath, `${dbPath}.bak`);
+    const newPath = `${dbPath}.new`;
+    const rollbackTmpPath = `${dbPath}.rollback.tmp`;
+    const backupsDir = backupsDirOf(dbPath);
+    let snapshotPath = '';
+    try {
+      // 1) 预校验：文件头、完整性与关键表，均不触碰当前活动库
+      if (!hasSqliteHeader(uploadedPath)) {
+        throw new BadRequestException('文件不是有效的 SQLite 数据库');
+      }
+      await inspectRestoreCandidate(uploadedPath);
+
+      // 2) 恢复前备份当前库为带时间戳的快照（同时作为失败回滚源）
+      mkdirSync(backupsDir, { recursive: true });
+      snapshotPath = nextSnapshotPath(backupsDir);
+      await this.prisma.$executeRawUnsafe(`VACUUM INTO ${sqliteLiteral(snapshotPath)}`);
+
+      // 3) 上传库复制为 .new 并 fsync，准备原子替换
+      copyFileSync(uploadedPath, newPath);
+      const newFd = openSync(newPath, 'r+');
+      try {
+        fsyncSync(newFd);
+      } finally {
+        closeSync(newFd);
+      }
+
+      // 4) 断开连接 → 清理旧库旁路文件 → 原子 rename 替换 → 重连
+      await this.prisma.$disconnect();
+      try {
+        removeSqliteSidecars(dbPath);
+        renameSync(newPath, dbPath);
+      } catch (error) {
+        await this.prisma.$connect().catch(() => undefined);
+        throw new InternalServerErrorException(
+          `恢复失败（替换数据库文件时出错），原数据库未改动：${error instanceof Error ? error.message : String(error)}`,
+        );
+      }
+      await this.prisma.$connect();
+
+      // 5) 换库后结构/完整性校验；失败则自动回滚到恢复前快照
+      try {
+        await this.validateActiveDatabase();
+      } catch (error) {
+        const reason = error instanceof Error ? error.message : String(error);
+        try {
+          await this.prisma.$disconnect();
+          removeSqliteSidecars(dbPath);
+          copyFileSync(snapshotPath, rollbackTmpPath);
+          const rbFd = openSync(rollbackTmpPath, 'r+');
+          try {
+            fsyncSync(rbFd);
+          } finally {
+            closeSync(rbFd);
+          }
+          renameSync(rollbackTmpPath, dbPath);
+          await this.prisma.$connect();
+          await this.validateActiveDatabase();
+        } catch (rollbackError) {
+          await this.prisma.$connect().catch(() => undefined);
+          throw new InternalServerErrorException(
+            `恢复失败且自动回滚失败，请使用 ${snapshotPath} 手动恢复：${
+              rollbackError instanceof Error ? rollbackError.message : String(rollbackError)
+            }`,
+          );
+        }
+        throw new InternalServerErrorException(`恢复失败，已自动回滚到恢复前的数据库：${reason}`);
+      }
+
+      pruneSnapshots(backupsDir);
+      return {
+        restored: true,
+        note: RESTORE_NOTE,
+        backupFile: basename(snapshotPath),
+      };
+    } finally {
+      this.restoreInProgress = false;
+      rmSync(uploadedPath, { force: true });
+      rmSync(newPath, { force: true });
+      rmSync(rollbackTmpPath, { force: true });
     }
-    writeFileSync(dbPath, file.buffer);
-    // 恢复的备份可能来自旧版本（缺表或缺列），立即自愈关键表结构，
-    // 避免恢复后 pickup 等模块报 P2021 500，无需手动重启。
+  }
+
+  /**
+   * 换库后对当前活动连接做结构与完整性校验（供 restore 调用；测试可 spy 注入失败验证回滚）：
+   * integrity_check 必须 ok、关键表必须齐全，并对可自愈的 PickupRecord 补齐缺失列。
+   */
+  async validateActiveDatabase(): Promise<void> {
+    const rows = await this.prisma.$queryRawUnsafe<Array<{ integrity_check?: string }>>(
+      `PRAGMA integrity_check`,
+    );
+    if (!(rows.length === 1 && rows[0]?.integrity_check === 'ok')) {
+      throw new Error('恢复后数据库完整性校验失败');
+    }
+    const tables = await listTables(this.prisma);
+    const missing = CRITICAL_TABLES.filter((t) => !tables.includes(t));
+    if (missing.length) {
+      throw new Error(`恢复后数据库缺少关键表：${missing.join('、')}`);
+    }
     await this.prisma.ensureSchema();
-    return {
-      restored: true,
-      note: '数据库已恢复，表结构已自动同步',
-    };
   }
 
   /** 全局 ⌘K 搜索：订单 / 运单 / 商品 / 客户 / 档口 */

@@ -64,6 +64,14 @@ const CLOSE_RESULTS = [
   { value: 'CANCELLED', label: '取消' },
 ]
 
+// 与后端 createRevisit 的允许集合保持一致；其余订单状态不可回访
+const REVISIT_ALLOWED_STATUSES = new Set([
+  'SHIPPED',
+  'RECEIVED',
+  'AFTER_SALE',
+  'LOGISTICS_EXCEPTION',
+])
+
 const REVISIT_RESULTS = [
   { value: 'SATISFIED', label: '满意' },
   { value: 'HAS_ISSUE', label: '有问题' },
@@ -324,18 +332,28 @@ export function AftersalesPage() {
                 </TableCell>
                 <TableCell>
                   <div className='flex flex-wrap gap-1'>
-                    <Button
-                      size='sm'
-                      variant='outline'
-                      onClick={() => {
-                        setRevisitFor(item)
-                        setRvOrderId(item.orderId)
-                        setRvResult('SATISFIED')
-                        setRvNote('')
-                      }}
-                    >
-                      回访
-                    </Button>
+                    {item.order &&
+                    REVISIT_ALLOWED_STATUSES.has(item.order.status) ? (
+                      <Button
+                        size='sm'
+                        variant='outline'
+                        onClick={() => {
+                          setRevisitFor(item)
+                          setRvOrderId(item.orderId)
+                          setRvResult('SATISFIED')
+                          setRvNote('')
+                        }}
+                      >
+                        回访
+                      </Button>
+                    ) : (
+                      <span
+                        className='self-center px-1 text-xs text-muted-foreground'
+                        title='仅已发货 / 已签收 / 物流异常 / 售后的订单可回访'
+                      >
+                        不可回访
+                      </span>
+                    )}
                     {item.status !== 'CLOSED' && (
                       <>
                         <Button size='sm' onClick={() => openHandle(item)}>
@@ -346,7 +364,11 @@ export function AftersalesPage() {
                           variant='ghost'
                           disabled={deleteMutation.isPending}
                           onClick={() => {
-                            if (window.confirm(`删除售后单 ${item.aftersaleNo}？订单将退回「已签收」`)) {
+                            if (
+                              window.confirm(
+                                `删除售后单 ${item.aftersaleNo}？订单将恢复开单前状态（未发货订单回到「档口备货中」，已发货订单回到「已签收」）`
+                              )
+                            ) {
                               deleteMutation.mutate(item.id)
                             }
                           }}
@@ -545,8 +567,9 @@ export function AftersalesPage() {
                 </Button>
               </div>
               <p className='text-xs text-muted-foreground'>
-                「已退款」（全额）→ 订单结案「已退款」；「部分退款」→
-                保留「已签收」并打「部分退款」标；「取消」→ 订单关闭为已取消。
+                「已退款」（全额）本次须等于剩余可退金额，订单结案「已退款」；
+                「部分退款」本次须小于剩余可退金额，订单恢复开单前状态并打「部分退款」标；
+                「取消」→ 订单关闭为已取消。
               </p>
             </div>
           )}

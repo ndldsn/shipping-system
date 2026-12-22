@@ -59,6 +59,9 @@ export function OrderDetailPage() {
   // 建单即备货中：可改明细的阶段 = 历史待确认 + 档口备货中（与后端 isDraft 一致）
   const isDraft =
     order?.status === 'PENDING_CONFIRM' || order?.status === 'STALL_PREPARING'
+  // 多款订单以明细为唯一事实源：不提供单款 SKU 编辑入口，仅允许改收件信息/备注等非 SKU 字段
+  const isMultiItem = (order?.items?.length ?? 0) > 1
+  const canEditSku = isDraft && !isMultiItem
 
   const confirmMutation = useMutation({
     mutationFn: () => confirmOrder(id),
@@ -82,7 +85,7 @@ export function OrderDetailPage() {
       }
       return updateOrder(
         id,
-        isDraft
+        canEditSku
           ? {
               ...base,
               productName: editForm.productName,
@@ -362,15 +365,26 @@ export function OrderDetailPage() {
           <DialogHeader>
             <DialogTitle>
               编辑订单 {order.orderNo}
-              {!isDraft && (
+              {isMultiItem ? (
+                <span className='ml-2 text-xs font-normal text-muted-foreground'>
+                  多款订单仅可修改收件信息与备注
+                </span>
+              ) : !isDraft ? (
                 <span className='ml-2 text-xs font-normal text-muted-foreground'>
                   发货前仅可修改收件信息与备注
                 </span>
-              )}
+              ) : null}
             </DialogTitle>
           </DialogHeader>
           <div className='space-y-3'>
-            {isDraft && (
+            {isMultiItem && (
+              <p className='rounded-md border bg-muted/30 p-2 text-xs text-muted-foreground'>
+                该订单包含 {order.items?.length ?? 0}{' '}
+                款商品，为保证明细、报价与成本一致，仅可修改收件信息、备注及截图等非
+                SKU 信息；如需改款请作废后重建。
+              </p>
+            )}
+            {canEditSku && (
               <div className='grid grid-cols-1 md:grid-cols-2 gap-2'>
                 <div className='space-y-1'>
                   <Label className='text-xs'>款名</Label>

@@ -584,6 +584,13 @@ export class OrdersService {
     const isDraft =
       status === OrderStatus.PENDING_CONFIRM ||
       status === OrderStatus.STALL_PREPARING;
+    // items 已从 UpdateOrderDto 白名单移除；这里再兜底拒绝直接调用服务时透传的 items
+    const rawDto = dto as UpdateOrderDto & { items?: unknown };
+    if (rawDto.items !== undefined) {
+      throw new BadRequestException(
+        '更新订单不支持提交 items 明细列表（多款明细不可通过编辑接口整组替换，如需改款请作废后重建）',
+      );
+    }
     /** 发货前只允许改收件与备注，款色码价涉及成本，仅建单/备货阶段可改 */
     const limitedFields = [
       'wechatName',
@@ -598,37 +605,8 @@ export class OrdersService {
       'buyerNote',
       'confirmScreenshot',
     ] as const;
-    const fullFields = [
-      'productId',
-      'customerId',
-      'productName',
-      'color',
-      'size',
-      'quantity',
-      'dropshipPrice',
-      'freight',
-      ...limitedFields,
-    ] as const;
-    const data: Prisma.SalesOrderUpdateInput = {};
-    for (const key of isDraft ? fullFields : limitedFields) {
-      if (key === 'productId' || key === 'customerId') continue;
-      if (dto[key] !== undefined) data[key] = dto[key] as never;
-    }
-    if (isDraft) {
-      if (dto.productId !== undefined) {
-        data.product = dto.productId
-          ? { connect: { id: dto.productId } }
-          : { disconnect: true };
-      }
-      if (dto.customerId !== undefined) {
-        data.customer = dto.customerId
-          ? { connect: { id: dto.customerId } }
-          : { disconnect: true };
-      }
-    }
     const skuFields = [
       'productId',
-      'customerId',
       'productName',
       'color',
       'size',
@@ -636,35 +614,169 @@ export class OrdersService {
       'dropshipPrice',
       'freight',
     ] as const;
+    const hasSkuEdit = skuFields.some((key) => dto[key] !== undefined);
+    const items = await this.prisma.salesOrderItem.findMany({
+      where: { orderId: id },
+      orderBy: { sortOrder: 'asc' },
+    });
+    // 明细是唯一事实源：多款订单不提供逐行编辑，备货阶段也只允许改非 SKU 字段
+    if (items.length > 1 && hasSkuEdit) {
+      throw new BadRequestException(
+        '多款订单仅可修改收件信息与备注（含截图等非 SKU 字段），不支持修改款名/颜色/尺码/数量/代发价/邮费；如需改款请作废后重建',
+      );
+    }
     if (!isDraft && skuFields.some((key) => dto[key] !== undefined)) {
       throw new BadRequestException(
         '款名/色码/数量/代发价/邮费仅「待确认」状态可改（备货开始后改动请作废重建）',
       );
     }
-    if (
-      dto.dropshipPrice !== undefined ||
-      dto.quantity !== undefined ||
-      dto.freight !== undefined
-    ) {
-      const dropshipPrice = dto.dropshipPrice ?? order.dropshipPrice;
-      const quantity = dto.quantity ?? order.quantity;
-      const freight = dto.freight ?? order.freight;
-      data.quoteAmount = this.calcQuote([{ dropshipPrice, quantity }], freight);
+    const data: Prisma.SalesOrderUpdateInput = {};
+    for (const key of limitedFields) {
+      if (dto[key] !== undefined) data[key] = dto[key] as never;
     }
-    const updated = await this.prisma.salesOrder.update({
-      where: { id },
-      data: {
-        ...data,
-        logs: {
-          create: {
-            toStatus: order.status,
-            action: 'UPDATE',
-            operator: operator ?? null,
+    if (isDraft && dto.customerId !== undefined) {
+      data.customer = dto.customerId
+        ? { connect: { id: dto.customerId } }
+        : { disconnect: true };
+    }
+
+    // 多款订单：明细/报价/成本一律不动，只更新收件、备注、截图及客户等非 SKU 字段
+    if (items.length > 1) {
+      const updated = await this.prisma.salesOrder.update({
+        where: { id },
+        data: {
+          ...data,
+          logs: {
+            create: {
+              toStatus: order.status,
+              action: 'UPDATE',
+              operator: operator ?? null,
+            },
           },
         },
+      });
+      return this.decorate(updated);
+    }
+
+    // 单款（恰好 1 条明细）与无明细旧单：同一事务内同步主表首款快照、唯一明细与报价
+    const updated = await this.prisma.$transaction(
+      async (tx) => {
+        if (items.length === 1) {
+          const item = items[0];
+          const productName = dto.productName ?? item.productName;
+          const color = dto.color ?? item.color;
+          const size = dto.size ?? item.size;
+          const quantity = dto.quantity ?? item.quantity;
+          const dropshipPrice = dto.dropshipPrice ?? item.dropshipPrice;
+          const freight = dto.freight ?? order.freight;
+          const productChanged =
+            (dto.productId !== undefined &&
+              (dto.productId as number | null) !== item.productId) ||
+            (dto.productName !== undefined &&
+              dto.productName !== item.productName);
+          let productId = item.productId;
+          let costPrice = item.costPrice;
+          if (productChanged) {
+            const product = await this.resolveProductForUpdate(tx, {
+              productId: dto.productId as number | null | undefined,
+              productName,
+            });
+            productId = product?.id ?? null;
+            costPrice = product?.costPrice ?? 0;
+          }
+          await tx.salesOrderItem.update({
+            where: { id: item.id },
+            data: {
+              productId,
+              productName,
+              color,
+              size,
+              quantity,
+              dropshipPrice,
+              costPrice,
+            },
+          });
+          Object.assign(data, {
+            productName,
+            color,
+            size,
+            quantity,
+            dropshipPrice,
+            freight,
+            quoteAmount: this.calcQuote([{ dropshipPrice, quantity }], freight),
+            product: productId
+              ? { connect: { id: productId } }
+              : { disconnect: true },
+          });
+        } else {
+          // 无明细旧单：主表即唯一事实源，不伪造明细；改款名/商品时同步商品关联
+          const productName = dto.productName ?? order.productName;
+          const color = dto.color ?? order.color;
+          const size = dto.size ?? order.size;
+          const quantity = dto.quantity ?? order.quantity;
+          const dropshipPrice = dto.dropshipPrice ?? order.dropshipPrice;
+          const freight = dto.freight ?? order.freight;
+          const productChanged =
+            (dto.productId !== undefined &&
+              (dto.productId as number | null) !== order.productId) ||
+            (dto.productName !== undefined &&
+              dto.productName !== order.productName);
+          let productId = order.productId;
+          if (productChanged) {
+            const product = await this.resolveProductForUpdate(tx, {
+              productId: dto.productId as number | null | undefined,
+              productName,
+            });
+            productId = product?.id ?? null;
+          }
+          Object.assign(data, {
+            productName,
+            color,
+            size,
+            quantity,
+            dropshipPrice,
+            freight,
+            quoteAmount: this.calcQuote([{ dropshipPrice, quantity }], freight),
+            product: productId
+              ? { connect: { id: productId } }
+              : { disconnect: true },
+          });
+        }
+        return tx.salesOrder.update({
+          where: { id },
+          data: {
+            ...data,
+            logs: {
+              create: {
+                toStatus: order.status,
+                action: 'UPDATE',
+                operator: operator ?? null,
+              },
+            },
+          },
+        });
       },
-    });
+      { timeout: 20000 },
+    );
     return this.decorate(updated);
+  }
+
+  /**
+   * 编辑订单改款名/商品时解析商品档案：显式传 productId 时只按 ID（null 表示清空关联），
+   * 否则按最终款名匹配；无匹配返回 null，由调用方把关联置空、成本归零。
+   */
+  private async resolveProductForUpdate(
+    tx: Prisma.TransactionClient,
+    input: { productId?: number | null; productName?: string | null },
+  ) {
+    if (input.productId !== undefined) {
+      if (input.productId === null) return null;
+      return tx.product.findUnique({ where: { id: input.productId } });
+    }
+    if (input.productName) {
+      return tx.product.findUnique({ where: { name: input.productName } });
+    }
+    return null;
   }
 
   /** S1 确认：待确认 → 档口备货中（收款环节已下线，确认即备货） */

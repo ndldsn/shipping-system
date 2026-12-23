@@ -7,7 +7,64 @@ on:
   workflow_dispatch: {}
 
 jobs:
+  verify:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Enable pnpm
+        run: corepack enable
+
+      - name: Install server deps
+        working-directory: server
+        run: pnpm install --frozen-lockfile
+
+      - name: Generate Prisma client
+        working-directory: server
+        run: pnpm exec prisma generate
+
+      - name: Server typecheck
+        working-directory: server
+        run: pnpm exec tsc -p tsconfig.build.json --noEmit
+
+      - name: Server tests
+        working-directory: server
+        run: pnpm test
+
+      - name: Server lint
+        working-directory: server
+        run: pnpm lint
+
+      - name: Install web deps
+        working-directory: web
+        run: pnpm install --frozen-lockfile
+
+      - name: Web typecheck
+        working-directory: web
+        run: pnpm exec tsc -b
+
+      - name: Install browser for tests
+        working-directory: web
+        run: pnpm exec playwright install chromium --with-deps
+
+      - name: Web tests
+        working-directory: web
+        run: pnpm test
+
+      - name: Web lint
+        working-directory: web
+        run: pnpm lint
+
   build:
+    needs: verify
     runs-on: ubuntu-latest
     permissions:
       contents: read

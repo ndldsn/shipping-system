@@ -165,4 +165,16 @@ export class ListShipmentsDto {
   @IsString()
   @MaxLength(64)
   material?: string;
+
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  page?: number;
+
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  pageSize?: number;
 }

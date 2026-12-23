@@ -1,2 +1,10 @@
 allowBuilds:
   esbuild: true
+  '@tailwindcss/oxide': true
+  lightningcss: true
+  prisma: true
+onlyBuiltDependencies:
+  - esbuild
+  - '@tailwindcss/oxide'
+  - lightningcss
+  - prisma

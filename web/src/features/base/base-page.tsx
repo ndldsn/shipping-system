@@ -1,7 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { useState } from 'react'
 import { toast } from 'sonner'
-import { RestoreDbButton } from '@/components/restore-db-button'
 import { Button } from '@/components/ui/button'
 import {
   Dialog,
@@ -23,7 +22,6 @@ import {
 import {
   createBase,
   deleteBase,
-  downloadBackup,
   fetchBase,
   updateBase,
   type BaseItem,
@@ -118,24 +116,6 @@ export function BaseDataPage() {
           </p>
         </div>
         <div className='flex items-center gap-2'>
-          <Button
-            variant='outline'
-            size='sm'
-            onClick={async () => {
-              const loading = toast.loading('正在备份数据库…')
-              try {
-                await downloadBackup()
-                toast.success('数据库备份已开始下载', { id: loading })
-              } catch (e) {
-                toast.error(e instanceof Error ? e.message : '备份失败', {
-                  id: loading,
-                })
-              }
-            }}
-          >
-            备份数据库
-          </Button>
-          <RestoreDbButton />
           <Button onClick={openCreate}>添加{meta.label}</Button>
         </div>
       </div>

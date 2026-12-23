@@ -6,12 +6,33 @@ export const api = axios.create({
   timeout: 15000,
 })
 
+/** 备份/恢复/大文件上传等长任务超时 */
+const LONG_TIMEOUT = 5 * 60 * 1000
+
 api.interceptors.request.use((config) => {
   const token = useAuthStore.getState().auth.accessToken
   if (token) {
     config.headers.Authorization = `Bearer ${token}`
   }
   return config
+})
+
+// 统一把后端 { message } 提取到 error.message，页面 toast 才不会只显示
+// "Request failed with status code 400"
+api.interceptors.response.use(undefined, (error: unknown) => {
+  const data = (
+    error as { response?: { data?: { message?: unknown } } }
+  )?.response?.data
+  const raw = data?.message
+  const message = Array.isArray(raw)
+    ? raw.join('；')
+    : typeof raw === 'string'
+      ? raw
+      : ''
+  if (message && error instanceof Error) {
+    error.message = message
+  }
+  return Promise.reject(error)
 })
 
 // ---------- 认证 ----------
@@ -36,16 +57,6 @@ export interface OrderLogItem {
   operator: string | null
   note: string | null
   createdAt: string
-}
-
-export interface PaymentItem {
-  id: number
-  amount: number
-  payMethod: string
-  paidAt: string
-  payerName: string | null
-  diffFlag: string
-  diffNote: string | null
 }
 
 export interface OrderItem {
@@ -99,7 +110,6 @@ export interface SalesOrder {
   orderedAt: string
   createdAt: string
   items?: OrderItem[]
-  payments?: PaymentItem[]
   logs?: OrderLogItem[]
   logisticsLegs?: Array<{
     id: number
@@ -112,23 +122,6 @@ export interface SalesOrder {
     notified: boolean
     labelPhoto: string | null
     note: string | null
-  }>
-  receivingQcs?: Array<{
-    id: number
-    result: string
-    /** 对应明细款（老单为空） */
-    item?: {
-      productName: string
-      color: string
-      size: string
-    } | null
-    actualColor: string | null
-    actualSize: string | null
-    actualQuantity: number | null
-    handler: string | null
-    handlerNote: string | null
-    checkedAt: string
-    checker: string | null
   }>
 }
 
@@ -173,6 +166,7 @@ export async function fetchOrders(params: {
   color?: string
   size?: string
   page?: number
+  pageSize?: number
 }) {
   const { data } = await api.get<{
     total: number
@@ -187,7 +181,7 @@ export async function fetchOrders(params: {
 
 export type OrderStatsGroup = 'day' | 'product' | 'customer' | 'stall'
 
-export interface OrderStatsBucket {
+interface OrderStatsBucket {
   key: string
   label: string
   orders: number
@@ -198,7 +192,7 @@ export interface OrderStatsBucket {
 }
 
 /** 统计页的逐单明细（一单一行，items 为款/色/码） */
-export interface OrderStatsOrderLine {
+interface OrderStatsOrderLine {
   id: number
   orderNo: string
   status: string
@@ -226,7 +220,7 @@ export interface OrderStatsOrderLine {
   }>
 }
 
-export interface OrderStatsResult {
+interface OrderStatsResult {
   range: { from: string; to: string }
   groupBy: OrderStatsGroup
   totals: {
@@ -238,7 +232,6 @@ export interface OrderStatsResult {
     freight: number
     received: number
     refund: number
-    paymentCount: number
     profit: number
     avgAmount: number
   }
@@ -395,19 +388,6 @@ export interface ShipmentItem {
     notified: boolean
     note: string | null
   } | null
-  shipChecklist: {
-    goodsMatch: boolean
-    nameMatch: boolean
-    phoneMatch: boolean
-    addressMatch: boolean
-  } | null
-  qc: {
-    id: number
-    result: string
-    actualColor: string | null
-    actualSize: string | null
-    actualQuantity: number | null
-  } | null
 }
 
 export async function fetchShipments(params: {
@@ -421,8 +401,15 @@ export async function fetchShipments(params: {
   category?: string
   /** 按材质筛未发货单 */
   material?: string
+  page?: number
+  pageSize?: number
 }) {
-  const { data } = await api.get<{ total: number; items: ShipmentItem[] }>(
+  const { data } = await api.get<{
+    total: number
+    page: number
+    pageSize: number
+    items: ShipmentItem[]
+  }>(
     '/shipments',
     {
       params,
@@ -526,7 +513,7 @@ export interface AftersaleItem {
   } | null
 }
 
-export interface RevisitItem {
+interface RevisitItem {
   id: number
   result: string
   resultLabel: string
@@ -539,8 +526,15 @@ export async function fetchAftersales(params: {
   q?: string
   status?: string
   type?: string
+  page?: number
+  pageSize?: number
 }) {
-  const { data } = await api.get<{ total: number; items: AftersaleItem[] }>(
+  const { data } = await api.get<{
+    total: number
+    page: number
+    pageSize: number
+    items: AftersaleItem[]
+  }>(
     '/aftersales',
     {
       params,
@@ -685,7 +679,7 @@ export async function fetchProducts(params: {
   return data
 }
 
-export interface ProductMatchParams {
+interface ProductMatchParams {
   sourcePlace?: string
   category?: string
   material?: string
@@ -795,7 +789,7 @@ export interface DashboardOrderCard {
   ageHours: number
 }
 
-export interface DashboardSummary {
+interface DashboardSummary {
   kpi: {
     todayNewOrders: number
     todayReceived: number
@@ -803,6 +797,7 @@ export interface DashboardSummary {
     todayShipments: number
     pendingShip: number
     exceptions: number
+    revisitDue: number
     todayProfit: number
   }
   aging: {
@@ -815,6 +810,7 @@ export interface DashboardSummary {
     preparingTransit: DashboardOrderCard[]
     readyToShip: DashboardOrderCard[]
     exceptions: DashboardOrderCard[]
+    revisitDue: DashboardOrderCard[]
   }
   trend: Array<{ date: string; orders: number; amount: number }>
 }
@@ -824,7 +820,7 @@ export async function fetchDashboard() {
   return data
 }
 
-export interface ReportsSummary {
+interface ReportsSummary {
   days: number
   orders: {
     total: number
@@ -834,12 +830,9 @@ export interface ReportsSummary {
   funds: {
     received: number
     cost: number
-    payable: number
     freight: number
     refund: number
     profit: number
-    paymentCount: number
-    reportCount: number
     refundCount: number
   }
   topProducts: Array<{
@@ -896,7 +889,7 @@ export interface BaseItem {
   status: string
 }
 
-export type BaseKind =
+type BaseKind =
   | 'categories'
   | 'colors'
   | 'sizes'
@@ -947,6 +940,7 @@ export async function uploadFile(file: File) {
     form,
     {
       headers: { 'Content-Type': 'multipart/form-data' },
+      timeout: LONG_TIMEOUT,
     }
   )
   return data
@@ -955,7 +949,10 @@ export async function uploadFile(file: File) {
 // ---------- 导出 / 备份 ----------
 
 async function downloadBlob(path: string, fallbackName: string) {
-  const res = await api.get<Blob>(path, { responseType: 'blob' })
+  const res = await api.get<Blob>(path, {
+    responseType: 'blob',
+    timeout: LONG_TIMEOUT,
+  })
   // 后端出错时也会返回 blob（错误 JSON），需识别并抛出，否则表现为"点击没反应"
   const contentType = String(res.headers['content-type'] ?? '')
   if (contentType.includes('application/json')) {
@@ -981,7 +978,7 @@ async function downloadBlob(path: string, fallbackName: string) {
 }
 
 export function exportCsv(
-  kind: 'orders' | 'payments' | 'products' | 'customers'
+  kind: 'orders' | 'products' | 'customers'
 ) {
   return downloadBlob(`/system/export/${kind}`, `${kind}.csv`)
 }
@@ -990,7 +987,7 @@ export function downloadBackup() {
   return downloadBlob('/system/backup', 'shipping-backup.db')
 }
 
-export interface ImportResult {
+interface ImportResult {
   created: number
   skipped: number
   total: number
@@ -1005,7 +1002,7 @@ export async function importCsv(
   const csv = await file.text()
   const { data } = await api.post<ImportResult>(`/system/import/${kind}`, {
     csv,
-  })
+  }, { timeout: 120_000 })
   return data
 }
 
@@ -1016,7 +1013,7 @@ export async function restoreDatabase(file: File) {
   const { data } = await api.post<{ restored: boolean; note: string }>(
     '/system/restore',
     form,
-    { headers: { 'Content-Type': 'multipart/form-data' }, timeout: 60000 }
+    { headers: { 'Content-Type': 'multipart/form-data' }, timeout: LONG_TIMEOUT }
   )
   return data
 }
@@ -1043,7 +1040,7 @@ export interface PickupRecord {
   createdAt: string
 }
 
-export type PickupRecordInput = Partial<Omit<PickupRecord, 'id' | 'createdAt'>>
+type PickupRecordInput = Partial<Omit<PickupRecord, 'id' | 'createdAt'>>
 
 /** 列出档口自提记录（dateFrom/dateTo 按录入时间过滤，YYYY-MM-DD） */
 export async function fetchPickupRecords(params?: {
@@ -1119,7 +1116,7 @@ export async function deletePickupRecordsBatch(ids: number[]) {
 
 // ---------- 全局搜索（⌘K） ----------
 
-export interface GlobalSearchResult {
+interface GlobalSearchResult {
   orders: Array<{
     id: number
     orderNo: string
@@ -1172,7 +1169,6 @@ export async function globalSearch(q: string) {
 
 export interface SystemSettings {
   prefixOrder: string
-  prefixReport: string
   prefixAftersale: string
   stallThresholdHours: number
   revisitDays: number
@@ -1188,7 +1184,7 @@ export async function updateSettings(payload: Partial<SystemSettings>) {
   return data
 }
 
-export interface StockBuckets {
+interface StockBuckets {
   items: Array<{
     productName: string
     onOrder: number

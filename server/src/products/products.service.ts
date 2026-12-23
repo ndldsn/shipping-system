@@ -91,13 +91,16 @@ export class ProductsService {
   async remove(id: number) {
     const product = await this.prisma.product.findUnique({ where: { id } });
     if (!product) throw new NotFoundException('商品不存在');
+    const [orderCount, itemCount] = await this.prisma.$transaction([
+      this.prisma.salesOrder.count({ where: { productId: id } }),
+      this.prisma.salesOrderItem.count({ where: { productId: id } }),
+    ]);
+    if (orderCount + itemCount > 0) {
+      throw new BadRequestException(
+        '该商品已关联订单，删除会把历史订单的商品关联置空。请改为停售（状态设为 stopped）',
+      );
+    }
     return this.prisma.product.delete({ where: { id } });
   }
 
-  /** 上架 / 下架 */
-  async setStatus(id: number, status: string) {
-    const product = await this.prisma.product.findUnique({ where: { id } });
-    if (!product) throw new NotFoundException('商品不存在');
-    return this.prisma.product.update({ where: { id }, data: { status } });
-  }
 }

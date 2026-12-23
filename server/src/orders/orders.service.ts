@@ -54,7 +54,49 @@ export class OrdersService {
     const first = items[0];
     const quoteAmount = this.calcQuote(items, freight);
 
-    const order = await this.prisma.$transaction(
+    for (let attempt = 1; attempt <= 3; attempt += 1) {
+      try {
+        const order = await this.createOrderInTransaction(
+          dto,
+          items,
+          first,
+          freight,
+          quoteAmount,
+          operator,
+        );
+        return this.decorate(order);
+      } catch (error) {
+        // 并发建单时两个请求可能取到同一单号；仅对 orderNo 唯一冲突重试
+        if (this.isOrderNoCollision(error) && attempt < 3) continue;
+        throw error;
+      }
+    }
+    throw new BadRequestException('建单失败，请重试');
+  }
+
+  private async createOrderInTransaction(
+    dto: CreateOrderDto,
+    items: Array<{
+      productId?: number;
+      productName: string;
+      color: string;
+      size: string;
+      quantity: number;
+      dropshipPrice: number;
+    }>,
+    first: {
+      productId?: number;
+      productName: string;
+      color: string;
+      size: string;
+      quantity: number;
+      dropshipPrice: number;
+    },
+    freight: number,
+    quoteAmount: number,
+    operator?: string,
+  ) {
+    return this.prisma.$transaction(
       async (tx) => {
         const orderNo = await this.numbering.nextOrderNo(new Date(), tx);
 
@@ -67,6 +109,11 @@ export class OrdersService {
                   where: { id: item.productId },
                 })
               : null;
+            if (item.productId && !product) {
+              throw new BadRequestException(
+                `商品 id=${item.productId} 不存在，请重新选择款式`,
+              );
+            }
             if (!product && item.productName) {
               product = await tx.product.findUnique({
                 where: { name: item.productName },
@@ -76,7 +123,7 @@ export class OrdersService {
           }),
         );
 
-        const order = await tx.salesOrder.create({
+        const created = await tx.salesOrder.create({
           data: {
             orderNo,
             // 建单即备货：不再设「待确认」中间态，省去一次确认点击，可直接进发货工作台
@@ -126,17 +173,28 @@ export class OrdersService {
             items: true,
           },
         });
-        return order;
+        // 客户同步放进同一事务：失败时订单一起回滚，避免"订单已建但接口 500"
+        await this.syncCustomerFromOrder(dto, tx);
+        return created;
       },
       { timeout: 20000 },
     );
-    // 收件人同步放到事务外，避免与事务内 SQLite 写锁冲突
-    await this.syncCustomerFromOrder(dto);
-    return this.decorate(order);
   }
 
   /** 建单后把收件人同步进客户表：已有则更新地址，没有则新建，避免重复 */
-  private async syncCustomerFromOrder(dto: CreateOrderDto) {
+  private async syncCustomerFromOrder(
+    dto: {
+      customerId?: number | null;
+      receiverName?: string | null;
+      receiverPhone?: string | null;
+      wechatName?: string | null;
+      province?: string | null;
+      city?: string | null;
+      district?: string | null;
+      address?: string | null;
+    },
+    client: Prisma.TransactionClient,
+  ) {
     const {
       customerId,
       receiverName,
@@ -161,7 +219,7 @@ export class OrdersService {
 
     // 1) 显式指定了客户 → 更新该客户
     if (customerId) {
-      await this.prisma.customer.update({
+      await client.customer.update({
         where: { id: customerId },
         data: {
           ...payload,
@@ -180,12 +238,12 @@ export class OrdersService {
     if (receiverPhone && receiverName)
       or.push({ name: receiverName, phone: receiverPhone });
     if (or.length) {
-      const existing = await this.prisma.customer.findFirst({
+      const existing = await client.customer.findFirst({
         where: { OR: or, status: { not: 'deleted' } },
         orderBy: { id: 'asc' },
       });
       if (existing) {
-        await this.prisma.customer.update({
+        await client.customer.update({
           where: { id: existing.id },
           data: {
             // 地址/收件人以最新订单为准
@@ -203,7 +261,7 @@ export class OrdersService {
     }
 
     // 3) 无重复 → 新建客户
-    await this.prisma.customer.create({
+    await client.customer.create({
       data: {
         ...payload,
         status: 'active',
@@ -212,20 +270,51 @@ export class OrdersService {
     });
   }
 
+  /** Prisma 唯一约束冲突（orderNo 并发取号） */
+  private isOrderNoCollision(error: unknown): boolean {
+    const e = error as { code?: string; meta?: { target?: unknown } };
+    if (e?.code !== 'P2002') return false;
+    const raw = e.meta?.target;
+    const target = Array.isArray(raw)
+      ? raw.join(',')
+      : typeof raw === 'string'
+        ? raw
+        : '';
+    return target.includes('orderNo');
+  }
+
   async list(query: ListOrdersDto) {
     const page = query.page && query.page > 0 ? query.page : 1;
-    const pageSize = query.pageSize && query.pageSize > 0 ? query.pageSize : 20;
+    const pageSize =
+      query.pageSize && query.pageSize > 0
+        ? Math.min(query.pageSize, 200)
+        : 20;
     const where: Prisma.SalesOrderWhereInput = {};
     if (query.status) where.status = query.status;
-    if (query.color) where.color = { contains: query.color };
-    if (query.size) where.size = { contains: query.size };
+    const and: Prisma.SalesOrderWhereInput[] = [];
+    if (query.color) {
+      and.push({
+        OR: [
+          { color: { contains: query.color } },
+          { items: { some: { color: { contains: query.color } } } },
+        ],
+      });
+    }
+    if (query.size) {
+      and.push({
+        OR: [
+          { size: { contains: query.size } },
+          { items: { some: { size: { contains: query.size } } } },
+        ],
+      });
+    }
     if (query.dateFrom || query.dateTo) {
       where.createdAt = {
         ...(query.dateFrom
-          ? { gte: new Date(`${query.dateFrom}T00:00:00`) }
+          ? { gte: this.parseDate(query.dateFrom, false) }
           : {}),
         ...(query.dateTo
-          ? { lte: new Date(`${query.dateTo}T23:59:59.999`) }
+          ? { lte: this.parseDate(query.dateTo, true) }
           : {}),
       };
     }
@@ -244,14 +333,19 @@ export class OrdersService {
       };
     }
     if (query.q) {
-      where.OR = [
-        { orderNo: { contains: query.q } },
-        { wechatName: { contains: query.q } },
-        { receiverName: { contains: query.q } },
-        { receiverPhone: { contains: query.q } },
-        { productName: { contains: query.q } },
-      ];
+      and.push({
+        OR: [
+          { orderNo: { contains: query.q } },
+          { wechatName: { contains: query.q } },
+          { receiverName: { contains: query.q } },
+          { receiverPhone: { contains: query.q } },
+          { productName: { contains: query.q } },
+          // 多款订单第 2 款起只在明细里，必须一并搜索
+          { items: { some: { productName: { contains: query.q } } } },
+        ],
+      });
     }
+    if (and.length) where.AND = and;
     const [total, rows] = await this.prisma.$transaction([
       this.prisma.salesOrder.count({ where }),
       this.prisma.salesOrder.findMany({
@@ -277,7 +371,7 @@ export class OrdersService {
   async stats(query: OrderStatsDto) {
     const now = new Date();
     const toDate = query.dateTo
-      ? new Date(`${query.dateTo}T23:59:59.999`)
+      ? this.parseDate(query.dateTo, true)
       : new Date(
           now.getFullYear(),
           now.getMonth(),
@@ -288,7 +382,7 @@ export class OrdersService {
           999,
         );
     const fromDate = query.dateFrom
-      ? new Date(`${query.dateFrom}T00:00:00`)
+      ? this.parseDate(query.dateFrom, false)
       : undefined;
     const groupBy = query.groupBy ?? 'day';
     const range = {
@@ -523,7 +617,6 @@ export class OrdersService {
         freight: Number(freightTotal.toFixed(2)),
         received: Number(received.toFixed(2)),
         refund: Number(refund.toFixed(2)),
-        paymentCount: rows.length,
         profit: Number(
           (amountTotal - costTotal - freightTotal - refund).toFixed(2),
         ),
@@ -548,16 +641,9 @@ export class OrdersService {
     const order = await this.prisma.salesOrder.findUnique({
       where: { id },
       include: {
-        payments: { orderBy: { createdAt: 'desc' } },
         items: { orderBy: { sortOrder: 'asc' } },
         logs: { orderBy: { createdAt: 'asc' } },
         logisticsLegs: { orderBy: { createdAt: 'desc' } },
-        receivingQcs: {
-          orderBy: { createdAt: 'desc' },
-          include: {
-            item: { select: { productName: true, color: true, size: true } },
-          },
-        },
       },
     });
     if (!order) throw new NotFoundException('订单不存在');
@@ -642,18 +728,25 @@ export class OrdersService {
 
     // 多款订单：明细/报价/成本一律不动，只更新收件、备注、截图及客户等非 SKU 字段
     if (items.length > 1) {
-      const updated = await this.prisma.salesOrder.update({
-        where: { id },
-        data: {
-          ...data,
-          logs: {
-            create: {
-              toStatus: order.status,
-              action: 'UPDATE',
-              operator: operator ?? null,
+      const updated = await this.prisma.$transaction(async (tx) => {
+        const row = await tx.salesOrder.update({
+          where: { id },
+          data: {
+            ...data,
+            logs: {
+              create: {
+                toStatus: order.status,
+                action: 'UPDATE',
+                operator: operator ?? null,
+              },
             },
           },
-        },
+        });
+        await this.syncCustomerFromOrder(
+          { ...row, customerId: row.customerId ?? undefined },
+          tx,
+        );
+        return row;
       });
       return this.decorate(updated);
     }
@@ -742,7 +835,7 @@ export class OrdersService {
               : { disconnect: true },
           });
         }
-        return tx.salesOrder.update({
+        const updated = await tx.salesOrder.update({
           where: { id },
           data: {
             ...data,
@@ -755,6 +848,12 @@ export class OrdersService {
             },
           },
         });
+        // 编辑收件信息时同步客户地址簿，避免下次下单带出旧地址
+        await this.syncCustomerFromOrder(
+          { ...updated, customerId: updated.customerId ?? undefined },
+          tx,
+        );
+        return updated;
       },
       { timeout: 20000 },
     );
@@ -806,10 +905,11 @@ export class OrdersService {
       OrderStatus.RECEIVED,
       OrderStatus.LOGISTICS_EXCEPTION,
       OrderStatus.AFTER_SALE,
+      OrderStatus.REFUNDED,
     ];
     if (NOT_DELETABLE.includes(status)) {
       throw new BadRequestException(
-        '已发货 / 已签收 / 物流异常 / 售后的订单不可删除（货物已交客户，留证可追溯）',
+        '已发货 / 已签收 / 物流异常 / 售后 / 已退款的订单不可删除（资金或货物已结案，留证可追溯）',
       );
     }
     // 双重保险：已有未作废的对客（outbound）运单则拒删
@@ -818,6 +918,14 @@ export class OrdersService {
     });
     if (liveOutbound > 0) {
       throw new BadRequestException('该订单已有对客发货运单，不可删除');
+    }
+    const aftersaleCount = await this.prisma.aftersale.count({
+      where: { orderId: id },
+    });
+    if (aftersaleCount > 0) {
+      throw new BadRequestException(
+        '该订单有售后记录，删除会丢失售后追溯，不可删除；请保留订单',
+      );
     }
     await this.prisma.$transaction([
       this.prisma.revisit.deleteMany({ where: { orderId: id } }),
@@ -862,6 +970,15 @@ export class OrdersService {
     const order = await this.prisma.salesOrder.findUnique({ where: { id } });
     if (!order) throw new NotFoundException('订单不存在');
     return order;
+  }
+
+  /** 解析 YYYY-MM-DD 为本地日期；非法值返回 400，避免 Prisma Invalid Date 500 */
+  private parseDate(value: string, endOfDay: boolean): Date {
+    const date = new Date(`${value}T${endOfDay ? '23:59:59.999' : '00:00:00'}`);
+    if (Number.isNaN(date.getTime())) {
+      throw new BadRequestException(`日期格式不正确：${value}，需为 YYYY-MM-DD`);
+    }
+    return date;
   }
 
   private decorate<T extends { status: string }>(order: T) {

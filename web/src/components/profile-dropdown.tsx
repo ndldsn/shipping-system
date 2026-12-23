@@ -1,4 +1,5 @@
 import { Link } from '@tanstack/react-router'
+import { useAuthStore } from '@/stores/auth-store'
 import useDialogState from '@/hooks/use-dialog-state'
 import { Avatar, AvatarFallback, AvatarImage } from '@/components/ui/avatar'
 import { Button } from '@/components/ui/button'
@@ -16,6 +17,10 @@ import { SignOutDialog } from '@/components/sign-out-dialog'
 
 export function ProfileDropdown() {
   const [open, setOpen] = useDialogState()
+  const user = useAuthStore((state) => state.auth.user)
+  const isAdmin = user?.role?.includes('admin') ?? false
+  const displayName = isAdmin ? '管理员' : '用户'
+  const account = user?.email ?? 'admin'
 
   return (
     <>
@@ -31,8 +36,8 @@ export function ProfileDropdown() {
         <DropdownMenuContent className='w-56' align='end' forceMount>
           <DropdownMenuLabel className='font-normal'>
             <div className='flex flex-col gap-1.5'>
-              <p className='text-sm leading-none font-medium'>管理员</p>
-              <p className='text-xs leading-none text-muted-foreground'>admin</p>
+              <p className='text-sm leading-none font-medium'>{displayName}</p>
+              <p className='text-xs leading-none text-muted-foreground'>{account}</p>
             </div>
           </DropdownMenuLabel>
           <DropdownMenuSeparator />

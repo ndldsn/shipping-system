@@ -4,7 +4,7 @@ import { cn } from '@/lib/utils'
 import { Input } from '@/components/ui/input'
 import { filterComboOptions } from './combo-options'
 
-export interface ComboInputProps
+interface ComboInputProps
   extends Omit<React.ComponentProps<'input'>, 'value' | 'onChange'> {
   value: string
   onValueChange: (value: string) => void

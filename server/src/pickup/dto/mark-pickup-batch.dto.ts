@@ -1,4 +1,4 @@
-import { Type } from 'class-transformer';
+import { Transform, Type } from 'class-transformer';
 import {
   ArrayMaxSize,
   ArrayMinSize,
@@ -19,7 +19,9 @@ export class MarkPickupBatchDto {
   ids!: number[];
 
   /** true = 全部提完，false = 全部撤销 */
-  @Type(() => Boolean)
+  @Transform(({ value }) =>
+    value === true || value === 'true' || value === 1 || value === '1',
+  )
   @IsBoolean()
   picked!: boolean;
 }

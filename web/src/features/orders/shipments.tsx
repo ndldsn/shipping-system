@@ -6,8 +6,12 @@ import {
   fetchBase,
   fetchShipmentStyles,
   fetchShipments,
+  markNotified,
+  markShipmentException,
+  markShipmentReceived,
   shipOrder,
   unshipOrder,
+  updateShipment,
   type BaseItem,
   type ShipmentItem,
   type ShipmentItemLine,
@@ -46,6 +50,8 @@ const STAGE_FILTERS = [
   { value: 'QC_PASSED', label: '待发货' },
   { value: 'PARTIALLY_SHIPPED', label: '部分发货' },
   { value: 'SHIPPED', label: '已发货' },
+  { value: 'RECEIVED', label: '已签收' },
+  { value: 'LOGISTICS_EXCEPTION', label: '物流异常' },
 ]
 
 /** 发货前置状态：档口备货中即可发；部分发货可继续补发剩余款 */
@@ -137,11 +143,25 @@ export function ShipmentsPage() {
   const [shipSource, setShipSource] = useState('')
   const [shipCategory, setShipCategory] = useState('')
   const [shipMaterial, setShipMaterial] = useState('')
+  const [pageSize, setPageSize] = useState(50)
+  const filterKey = JSON.stringify([stage, q, style, shipSource, shipCategory, shipMaterial, pageSize])
+  const [pager, setPager] = useState({ key: filterKey, page: 1 })
+  const page = pager.key === filterKey ? pager.page : 1
+  const setPage = (next: number) => setPager({ key: filterKey, page: next })
   const [shipFor, setShipFor] = useState<ShipmentItem | null>(null)
   /** 部分发货：逐款勾选 + 本次件数（key = 明细行 id） */
   const [shipLines, setShipLines] = useState<
     Record<number, { checked: boolean; qty: string }>
   >({})
+  type ShipActionKind = 'receive' | 'exception' | 'shipment'
+  const [actionFor, setActionFor] = useState<{
+    kind: ShipActionKind
+    item: ShipmentItem
+  } | null>(null)
+  const [actionReason, setActionReason] = useState('DELAY')
+  const [actionNote, setActionNote] = useState('')
+  const [actionExpress, setActionExpress] = useState('')
+  const [actionTracking, setActionTracking] = useState('')
 
   const { data, isLoading } = useQuery({
     queryKey: [
@@ -152,6 +172,8 @@ export function ShipmentsPage() {
       shipSource,
       shipCategory,
       shipMaterial,
+      page,
+      pageSize,
     ],
     queryFn: () =>
       fetchShipments({
@@ -161,6 +183,8 @@ export function ShipmentsPage() {
         sourcePlace: shipSource || undefined,
         category: shipCategory || undefined,
         material: shipMaterial || undefined,
+        page,
+        pageSize,
       }),
   })
 
@@ -227,6 +251,58 @@ export function ShipmentsPage() {
     },
     onError: (e: Error) => toast.error(e.message),
   })
+
+  const notifyMutation = useMutation({
+    mutationFn: (id: number) => markNotified(id),
+    onSuccess: () => {
+      toast.success('已标记为已通知客户')
+      qc.invalidateQueries({ queryKey: ['shipments'] })
+    },
+    onError: (e: Error) => toast.error(e.message),
+  })
+
+  const actionMutation = useMutation({
+    mutationFn: async () => {
+      if (!actionFor) return
+      const id = actionFor.item.id
+      if (actionFor.kind === 'receive') {
+        return markShipmentReceived(id, actionNote || undefined)
+      }
+      if (actionFor.kind === 'exception') {
+        return markShipmentException(id, {
+          reason: actionReason,
+          note: actionNote || undefined,
+        })
+      }
+      return updateShipment(id, {
+        expressCompany: actionExpress || undefined,
+        trackingNo: actionTracking || undefined,
+        note: actionNote || undefined,
+      })
+    },
+    onSuccess: () => {
+      toast.success(
+        actionFor?.kind === 'receive'
+          ? '已确认签收'
+          : actionFor?.kind === 'exception'
+            ? '已标记物流异常'
+            : '运单信息已保存'
+      )
+      setActionFor(null)
+      setActionNote('')
+      qc.invalidateQueries({ queryKey: ['shipments'] })
+      qc.invalidateQueries({ queryKey: ['orders'] })
+    },
+    onError: (e: Error) => toast.error(e.message),
+  })
+
+  function openAction(kind: ShipActionKind, item: ShipmentItem) {
+    setActionFor({ kind, item })
+    setActionReason('DELAY')
+    setActionNote('')
+    setActionExpress(item.outbound?.expressCompany ?? '')
+    setActionTracking(item.outbound?.trackingNo ?? '')
+  }
 
   /** 该明细行本次能不能勾：只剩「已发完」不能勾（到货/质检已下线） */
   function lineBlocked(l: ShipmentItemLine) {
@@ -646,6 +722,44 @@ export function ShipmentsPage() {
                         撤回
                       </Button>
                     )}
+                    {(item.status === 'SHIPPED' ||
+                      item.status === 'LOGISTICS_EXCEPTION') && (
+                      <>
+                        <Button
+                          size='sm'
+                          variant='outline'
+                          onClick={() => openAction('receive', item)}
+                        >
+                          签收
+                        </Button>
+                        {item.status === 'SHIPPED' && (
+                          <Button
+                            size='sm'
+                            variant='outline'
+                            onClick={() => openAction('exception', item)}
+                          >
+                            物流异常
+                          </Button>
+                        )}
+                        <Button
+                          size='sm'
+                          variant='ghost'
+                          onClick={() => openAction('shipment', item)}
+                        >
+                          补录运单
+                        </Button>
+                      </>
+                    )}
+                    {item.status === 'SHIPPED' && (
+                      <Button
+                        size='sm'
+                        variant='ghost'
+                        disabled={item.outbound?.notified || notifyMutation.isPending}
+                        onClick={() => notifyMutation.mutate(item.id)}
+                      >
+                        {item.outbound?.notified ? '已通知' : '通知客户'}
+                      </Button>
+                    )}
                     {item.status === 'RECEIVED' && (
                       <Link
                         to='/orders/$orderId'
@@ -661,6 +775,43 @@ export function ShipmentsPage() {
             ))}
           </TableBody>
         </Table>
+      </div>
+
+      <div className='flex flex-wrap items-center justify-between gap-2'>
+        <p className='text-xs text-muted-foreground'>
+          共 {data?.total ?? 0} 条 · 第 {page} /{' '}
+          {Math.max(1, Math.ceil((data?.total ?? 0) / pageSize))} 页
+        </p>
+        <div className='flex items-center gap-2'>
+          <Select
+            value={String(pageSize)}
+            onValueChange={(v) => setPageSize(Number(v))}
+          >
+            <SelectTrigger className='h-8 w-[92px]'>
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              <SelectItem value='50'>50 条/页</SelectItem>
+              <SelectItem value='100'>100 条/页</SelectItem>
+            </SelectContent>
+          </Select>
+          <Button
+            variant='outline'
+            size='sm'
+            disabled={page <= 1}
+            onClick={() => setPage(page - 1)}
+          >
+            上一页
+          </Button>
+          <Button
+            variant='outline'
+            size='sm'
+            disabled={page >= Math.max(1, Math.ceil((data?.total ?? 0) / pageSize))}
+            onClick={() => setPage(page + 1)}
+          >
+            下一页
+          </Button>
+        </div>
       </div>
 
       {/* 发货弹窗：面单对照 + 检查单 */}
@@ -802,6 +953,83 @@ export function ShipmentsPage() {
               <p className='text-xs text-muted-foreground'>
                 色码核三遍，地址两对照。一件都没勾不允许交寄；只勾部分款式即部分发货，剩余款可继续补发。
               </p>
+            </div>
+          )}
+        </DialogContent>
+      </Dialog>
+
+      {/* 签收 / 物流异常 / 补录运单 */}
+      <Dialog open={!!actionFor} onOpenChange={(open) => !open && setActionFor(null)}>
+        <DialogContent className='sm:max-w-md'>
+          <DialogHeader>
+            <DialogTitle>
+              {actionFor?.kind === 'receive'
+                ? '确认签收'
+                : actionFor?.kind === 'exception'
+                  ? '标记物流异常'
+                  : '补录运单'}{' '}
+              · {actionFor?.item.orderNo}
+            </DialogTitle>
+          </DialogHeader>
+          {actionFor && (
+            <div className='space-y-3'>
+              {actionFor.kind === 'exception' && (
+                <div className='grid gap-1.5'>
+                  <label className='text-sm'>异常原因</label>
+                  <Select value={actionReason} onValueChange={setActionReason}>
+                    <SelectTrigger>
+                      <SelectValue />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value='DELAY'>物流停滞</SelectItem>
+                      <SelectItem value='LOST'>包裹丢失</SelectItem>
+                      <SelectItem value='DAMAGED'>包裹破损</SelectItem>
+                      <SelectItem value='RETURNED'>退回</SelectItem>
+                      <SelectItem value='WRONG_ADDR'>地址有误</SelectItem>
+                      <SelectItem value='OTHER'>其他</SelectItem>
+                    </SelectContent>
+                  </Select>
+                </div>
+              )}
+              {actionFor.kind === 'shipment' && (
+                <>
+                  <div className='grid gap-1.5'>
+                    <label className='text-sm'>快递公司</label>
+                    <Input
+                      value={actionExpress}
+                      onChange={(e) => setActionExpress(e.target.value)}
+                      placeholder='如 中通'
+                    />
+                  </div>
+                  <div className='grid gap-1.5'>
+                    <label className='text-sm'>运单号</label>
+                    <Input
+                      value={actionTracking}
+                      onChange={(e) => setActionTracking(e.target.value)}
+                      placeholder='快递单号'
+                    />
+                  </div>
+                </>
+              )}
+              <div className='grid gap-1.5'>
+                <label className='text-sm'>备注</label>
+                <Input
+                  value={actionNote}
+                  onChange={(e) => setActionNote(e.target.value)}
+                  placeholder='可选'
+                />
+              </div>
+              <div className='flex justify-end gap-2'>
+                <Button variant='outline' onClick={() => setActionFor(null)}>
+                  取消
+                </Button>
+                <Button
+                  disabled={actionMutation.isPending}
+                  onClick={() => actionMutation.mutate()}
+                >
+                  确认
+                </Button>
+              </div>
             </div>
           )}
         </DialogContent>

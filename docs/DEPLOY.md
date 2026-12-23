@@ -8,7 +8,7 @@
 
 | 服务 | 技术栈 | 容器内端口 | 说明 |
 | --- | --- | --- | --- |
-| `server` | NestJS 12 + Prisma + SQLite | `3000` | 启动时自动 `prisma db push` 建表；**只在 compose 内网暴露，不映射宿主机** |
+| `server` | NestJS 12 + Prisma + SQLite | `3000` | 启动时自动执行 `scripts/migrate.mjs`（迁移/老库接管）；**只在 compose 内网暴露，不映射宿主机** |
 | `web` | React + Vite 静态产物 + nginx | `80` | `/api` 反代到 `server:3000`；映射到宿主机回环 `127.0.0.1:${WEB_PORT}` |
 
 数据全部落在宿主机 `./data/`：`dev.db`（SQLite）+ `uploads/`（上传文件），容器重启不丢。
@@ -60,9 +60,10 @@ ls -ld data data/uploads
 docker compose pull
 docker compose up -d
 
-# 1.6 【关键】等 server 起来后再重启一次 web
-#     web 若先于 server 就绪启动，nginx 会缓存解析失败的 upstream，持续返回 502。
-docker compose ps                 # 确认 server 状态为 Up
+# 1.6 等 server 健康后再启动 web
+#     compose 已配置 /api/health 健康检查，web 在 server healthy 后启动；
+#     若仍遇到 502，再手动 restart web 重新解析 upstream。
+docker compose ps                 # 确认 server 状态为 Up (healthy)
 docker compose restart web
 
 # 1.7 初始化管理员（仅首次）
@@ -190,6 +191,10 @@ docker compose ps
 # 备份
 tar czf /backup/shipping-$(date +%F).tar.gz /srv/shipping-system/data
 
+# 数据库一致性快照（保留最近 30 份，可挂 crontab）
+docker compose exec server node scripts/backup.mjs
+# 0 3 * * * cd /srv/shipping-system && docker compose exec -T server node scripts/backup.mjs
+
 # 恢复：停服务 → 覆盖 data → 起服务
 docker compose down
 tar xzf /backup/shipping-YYYY-MM-DD.tar.gz -C /
@@ -208,7 +213,10 @@ docker compose logs -f web           # 前端日志
 docker compose restart server        # 重启后端
 docker compose down                  # 停止并移除容器（数据保留）
 docker compose exec server node scripts/seed.mjs   # 建/重置管理员
+curl -fsS http://127.0.0.1:8080/api/health           # 健康检查
 ```
+
+> `scripts/seed.mjs` 对已存在账号默认只恢复启用状态，不重置密码；确需重置请加 `--force-reset`。
 
 ---
 
@@ -260,7 +268,7 @@ docker compose restart web                    # 重解析
 
 - **SQLite 单实例**：只跑一个 server 副本，**不要** scale 多个实例并发写同一个 `dev.db`。
 - **敏感文件**：`.env`、`*.db`、`data/`、`uploads/` 已被 `.gitignore` / `.dockerignore` 排除，勿 `git add -f`。
-- **`prisma db push`** 只同步 schema，不自动跑数据迁移脚本（`server/scripts/*.mjs` 按需手动执行）。
+- 数据库结构由 `prisma/migrations/` + `scripts/migrate.mjs` 管理；数据修复脚本（`server/scripts/*.mjs`）仍需按需手动执行。
 - **升级前备份** `data/`。
 
 ---
@@ -279,7 +287,7 @@ docker compose restart web                    # 重解析
 cd server
 cp .env.example .env    # 默认值可直接跑本地开发；生产请改 JWT_SECRET（openssl rand -hex 32）
 pnpm install
-npx prisma db push && node scripts/seed.mjs
+npx prisma generate && node scripts/migrate.mjs && node scripts/seed.mjs
 pnpm build && node dist/main
 
 # 前端（另开终端）

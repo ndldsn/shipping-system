@@ -33,7 +33,7 @@ A shipping / dropship order management system (出货管理系统): orders, prod
 
 ### Entry points
 
-- `src/main.ts` — bootstraps the app. Sets the global prefix `api`, enables CORS, creates `uploads/` at runtime, serves it at `/api/uploads/`, installs a global `ValidationPipe({ whitelist: true, transform: true, forbidNonWhitelisted: true })`, then listens on `PORT` (3000 by default). Logs `API listening on http://localhost:<port>/api` once up.
+- `src/main.ts` — bootstraps the app. Sets the global prefix `api`, configures CORS from `CORS_ORIGINS` (same-origin by default), creates `uploads/` at runtime, serves it at `/api/uploads/` behind a JWT check (Authorization / `?token=` / login Cookie), adds security headers and a JSON body limit, installs a global `ValidationPipe({ whitelist: true, transform: true, forbidNonWhitelisted: true })`, then listens on `PORT` (3000 by default). Logs `API listening on http://localhost:<port>/api` once up. `GET /api/health` is a lightweight health endpoint.
 - `src/app.module.ts` — the root module. Note there is **no** `AppController` or `AppService` in `src/` (the Nest starter ships both; this project does not). Every endpoint lives in a feature module, so add new routes to a module rather than inventing a root controller.
 
 ### Modules
@@ -63,9 +63,9 @@ Shared helpers live in `src/shared/`, not as modules:
 
 ### Data
 
-Prisma + SQLite (`prisma/schema.prisma`, 20 models). **There are no migrations** — the project uses `npx prisma db push`. The Docker image runs `npx prisma db push --skip-generate` on every container start (see `Dockerfile`), so schema changes ship automatically; one-off data fixes are hand-written scripts in `scripts/*.mjs` and must be run manually.
+Prisma + SQLite (`prisma/schema.prisma`, 20 models). Migrations live in `prisma/migrations/` with `0_init` as the baseline. `scripts/migrate.mjs` handles both fresh and legacy databases (adopts an existing DB by `db push` + `migrate resolve`, then runs `migrate deploy`); the Docker image runs it on every start. Add a new migration with `prisma migrate diff`/`migrate dev` for schema changes instead of relying on `db push`; one-off data fixes are hand-written scripts in `scripts/*.mjs` and must be run manually.
 
-Because SQLite drops a column by rebuilding the table, **back up `prisma/dev.db` before any `db push` that removes or retypes a field**.
+Because SQLite drops a column by rebuilding the table, **back up `prisma/dev.db` before any migration that removes or retypes a field**.
 
 ### Environment variables read by code
 
@@ -73,15 +73,15 @@ Because SQLite drops a column by rebuilding the table, **back up `prisma/dev.db`
 | --- | --- | --- |
 | `PORT` | `src/main.ts` | `3000` |
 | `DATABASE_URL` | Prisma | — |
-| `JWT_SECRET` | `src/auth/auth.module.ts` | `change-me-in-production` |
+| `JWT_SECRET` | `src/auth/auth.module.ts` | 非生产回退 `change-me-in-production`；生产缺失/占位值启动失败 |
 | `JWT_EXPIRES_SECONDS` | `src/auth/auth.module.ts` | `604800` (7 days) |
-| `SEED_USERNAME` / `SEED_PASSWORD` | `scripts/seed.mjs` | `admin` / `admin123` |
+| `SEED_USERNAME` / `SEED_PASSWORD` | `scripts/seed.mjs` | `admin` / `admin123`（已存在账号默认不重置密码，需 `--force-reset`） |
 
 `ConfigModule.forRoot({ isGlobal: true })` is registered in `app.module.ts`, so inject `ConfigService` rather than reading `process.env` directly in new code.
 
 ## Commands
 
-Package manager is **pnpm** (`pnpm-lock.yaml`, and `web/package.json` pins `packageManager: pnpm@12.23.0`). Do not introduce npm or yarn commands.
+Package manager is **pnpm** (`pnpm-lock.yaml`, and `web/package.json` pins `packageManager: pnpm@11.7.0`). Do not introduce npm or yarn commands.
 
 | Command | Does |
 | --- | --- |
@@ -93,22 +93,16 @@ Package manager is **pnpm** (`pnpm-lock.yaml`, and `web/package.json` pins `pack
 | `pnpm test` | `vitest run` |
 | `pnpm test:e2e` | `vitest run --config ./vitest.config.e2e.ts` |
 
-Production deployment is **Docker Compose**, documented in `../docs/DEPLOY.md`. Ignore the `deploy` / `@nestjs/mau` entries in `package.json` — they are starter leftovers and unused here.
+Production deployment is **Docker Compose**, documented in `../docs/DEPLOY.md`. The starter-only `deploy` script and `@nestjs/mau` / `@nestjs/observe` dependencies have been removed.
 
 ## Tests
 
-Unit tests sit beside the code as `*.spec.ts` (`vitest.config.ts` globs `**/*.spec.ts`, `globals: true`). The e2e test is `test/app.e2e-spec.ts`, run through `vitest.config.e2e.ts`. Coverage today is thin — `src/products/products.service.spec.ts` is the only unit test — so a change to business logic is usually the first test for that module.
+Unit tests sit beside the code as `*.spec.ts` (`vitest.config.ts` globs `**/*.spec.ts`, `globals: true`). The e2e test is `test/app.e2e-spec.ts` (health check), run through `vitest.config.e2e.ts`. There are 13 spec files / 117 tests; coverage is about 58% statements, with reports/dashboard still thin — cover the behaviour you change.
 
 When a task says how to test, follow it. When it says nothing, cover the behaviour you change with focused tests rather than adding broad e2e suites.
 
-## Production data: NestJS Observe is NOT wired up
+## Production data and telemetry
 
-The `@nestjs/observe` package is listed in `dependencies` (^0.3.0) but **is not imported anywhere in `src/`** — there is no `ObserveModule` in `app.module.ts`, and the app sends no telemetry. Do not claim otherwise, and do not describe production behaviour from Observe data.
+The app sends **no telemetry**; `@nestjs/observe` / `@nestjs/mau` have been removed from the dependency list. Do not claim production behaviour from telemetry.
 
-If someone wants it enabled, it is a deliberate setup step, not something already in place:
-
-- The key pair comes from `OBSERVE_APP_KEY` and `OBSERVE_APP_SECRET` in `.env`, which `npx @nestjs/observe link` writes. Until `OBSERVE_APP_KEY` is set, the app isn't linked and sends nothing.
-- `link` opens a browser to approve a code (signing up for free if needed). If asked to run it, use `--no-browser` in the background and pass on the address and code it prints. Never write the keys yourself.
-- Once linked, add `ObserveModule` to the `imports` in `src/app.module.ts` — check the installed package's own docs for the exact import and options before writing it, since nothing in this repo demonstrates it.
-
-When a task depends on how the app behaves in production, work from real evidence rather than the code alone. Without Observe linked, ask the user to reproduce and share the failing request's status, response body, and `docker compose logs --tail=100 server` output.
+When a task depends on how the app behaves in production, work from real evidence: ask the user to reproduce and share the failing request's status, response body, and `docker compose logs --tail=100 server` output.

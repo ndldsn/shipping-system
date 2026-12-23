@@ -119,6 +119,9 @@ function corruptDataPage(file: string): void {
   const pageCount = buf.readUInt32BE(28);
   const last = (pageCount - 1) * pageSize + 8;
   const mid = Math.floor(buf.length / 2);
+  // 页 1（sqlite_master）保留前 100 字节文件头，其余页内结构破坏，
+  // 确保能通过文件头校验但 integrity_check 必然失败（新增索引后原破坏点可能不再命中）
+  buf.fill(0x7f, 100, Math.min(buf.length, pageSize));
   buf.fill(0x7f, last, last + 16);
   buf.fill(0x7f, mid, mid + 16);
   writeFileSync(file, buf);
@@ -316,6 +319,23 @@ describe('POST /api/system/restore', () => {
     rmSync(missingFile, { force: true });
   });
 
+  it('缺必要列（旧备份）→ 400 预拒绝，提示列名，原库数据不变', async () => {
+    const before = await prisma.salesOrder.count();
+    const oldFile = join(tempDir, 'old-columns.db');
+    copyFileSync(dbPath, oldFile);
+    const breaker = openDb(oldFile);
+    await breaker.$connect();
+    await breaker.$executeRawUnsafe(`ALTER TABLE "User" DROP COLUMN "tokenVersion"`);
+    await breaker.$disconnect();
+
+    const res = await uploadRestore(oldFile, 'old-columns.db').expect(400);
+    const msg = String(res.body.message);
+    expect(msg).toContain('缺少必要列');
+    expect(msg).toContain('User.tokenVersion');
+    expect(await prisma.salesOrder.count()).toBe(before);
+    rmSync(oldFile, { force: true });
+  });
+
   it('坏文件（随机字节 / 截断）→ 400 且原库数据不变', async () => {
     const before = await prisma.salesOrder.count();
 
@@ -439,4 +459,3 @@ describe('POST /api/system/restore', () => {
     rmSync(backupsDir, { recursive: true, force: true });
   });
 });
-

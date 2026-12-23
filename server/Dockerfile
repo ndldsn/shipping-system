@@ -21,11 +21,13 @@ RUN apt-get update \
   && ln -snf /usr/share/zoneinfo/$TZ /etc/localtime && echo $TZ > /etc/timezone \
   && rm -rf /var/lib/apt/lists/*
 RUN corepack enable && groupadd -r app && useradd -r -g app app
-COPY --from=build /app/package.json /app/pnpm-lock.yaml ./
+COPY --from=build /app/package.json /app/pnpm-lock.yaml /app/pnpm-workspace.yaml ./
 COPY --from=build /app/node_modules ./node_modules
 COPY --from=build /app/dist ./dist
 COPY --from=build /app/prisma ./prisma
 COPY --from=build /app/scripts ./scripts
+RUN pnpm prune --prod \
+  && node node_modules/prisma/build/index.js generate
 USER app
 EXPOSE 3000
-CMD ["sh", "-c", "npx prisma db push --skip-generate && node dist/main.js"]
+CMD ["sh", "-c", "node scripts/migrate.mjs && node dist/main.js"]

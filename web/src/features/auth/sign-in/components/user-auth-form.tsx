@@ -23,7 +23,7 @@ import { PasswordInput } from '@/components/password-input'
 
 const formSchema = z.object({
   username: z.string().min(1, '请输入用户名'),
-  password: z.string().min(4, '密码至少 4 位'),
+  password: z.string().min(8, '密码至少 8 位'),
 })
 
 interface UserAuthFormProps extends React.HTMLAttributes<HTMLFormElement> {
@@ -51,7 +51,6 @@ export function UserAuthForm({ className, redirectTo, ...props }: UserAuthFormPr
         accountNo: String(data.user.id),
         email: data.user.username,
         role: [data.user.role],
-        exp: Date.now() + 7 * 24 * 60 * 60 * 1000,
       })
       auth.setAccessToken(data.token)
       toast.success(`欢迎，${data.user.name}`)

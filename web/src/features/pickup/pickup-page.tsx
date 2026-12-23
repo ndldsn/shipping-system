@@ -67,6 +67,8 @@ const fmtTime = (iso: string) => format(new Date(iso), 'yyyy-MM-dd HH:mm')
 const MAX_EXPAND_PIECES = 100
 /** 后端批量新建接口单次上限（CreatePickupRecordsBatchDto） */
 const BATCH_CREATE_SIZE = 100
+/** 自提记录按「档口+地址」分组展示，每页最多显示多少组 */
+const GROUPS_PER_PAGE = 8
 
 /** 逗号分隔的选项串 → 数组（去空、去重） */
 const splitOptions = (v: string | null | undefined) =>
@@ -138,6 +140,7 @@ export function PickupPage() {
   const [openGroups, setOpenGroups] = useState<Set<string>>(new Set())
   // 历史遗留的多件记录（未拆成单件）按件展开
   const [openPieces, setOpenPieces] = useState<Set<number>>(new Set())
+  const [groupPage, setGroupPage] = useState(1)
 
   // 行内二次确认删除（单条按记录 id，整组按组 key）
   const [confirmDel, setConfirmDel] = useState<number | null>(null)
@@ -465,6 +468,12 @@ export function PickupPage() {
       )
     })
   })()
+  const totalGroupPages = Math.max(1, Math.ceil(groups.length / GROUPS_PER_PAGE))
+  const safeGroupPage = Math.min(groupPage, totalGroupPages)
+  const visibleGroups = groups.slice(
+    (safeGroupPage - 1) * GROUPS_PER_PAGE,
+    safeGroupPage * GROUPS_PER_PAGE,
+  )
 
   return (
     <div className='space-y-4 p-4 md:p-6'>
@@ -477,7 +486,13 @@ export function PickupPage() {
             {range ? ` · ${formatRangeLabel(range)}` : ' · 全部时间'}
           </p>
         </div>
-        <DateRangeFilter value={range} onChange={setRange} />
+        <DateRangeFilter
+          value={range}
+          onChange={(next) => {
+            setRange(next)
+            setGroupPage(1)
+          }}
+        />
       </div>
 
       <form onSubmit={handleSubmit} className='space-y-3'>
@@ -634,7 +649,7 @@ export function PickupPage() {
                   </TableRow>
                 </TableHeader>
                 <TableBody>
-                  {groups.map((g) => {
+                  {visibleGroups.map((g) => {
                     // 只有一条记录的组直接平铺，不显示可展开的组头
                     if (g.records.length === 1) {
                       const r = g.records[0]
@@ -998,6 +1013,31 @@ export function PickupPage() {
                   })}
                 </TableBody>
               </Table>
+            </div>
+          )}
+          {groups.length > GROUPS_PER_PAGE && (
+            <div className='flex flex-wrap items-center justify-between gap-2 border-t pt-3'>
+              <p className='text-xs text-muted-foreground'>
+                共 {groups.length} 组 · 第 {safeGroupPage} / {totalGroupPages} 页
+              </p>
+              <div className='flex items-center gap-2'>
+                <Button
+                  variant='outline'
+                  size='sm'
+                  disabled={safeGroupPage <= 1}
+                  onClick={() => setGroupPage(safeGroupPage - 1)}
+                >
+                  上一页
+                </Button>
+                <Button
+                  variant='outline'
+                  size='sm'
+                  disabled={safeGroupPage >= totalGroupPages}
+                  onClick={() => setGroupPage(safeGroupPage + 1)}
+                >
+                  下一页
+                </Button>
+              </div>
             </div>
           )}
         </CardContent>

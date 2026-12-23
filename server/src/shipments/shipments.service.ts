@@ -9,6 +9,7 @@ import { OrderFlowService } from '../shared/order-state/order-flow.service.js';
 import {
   ORDER_STATUS_LABEL,
   OrderStatus,
+  canTransition,
 } from '../shared/order-state/order-status.js';
 import {
   ListShipmentsDto,
@@ -126,7 +127,13 @@ export class ShipmentsService {
         select: { id: true },
       });
       const ids = products.map((p) => p.id);
-      if (!ids.length) return { total: 0, items: [] };
+      if (!ids.length)
+        return {
+          total: 0,
+          page: query.page ?? 1,
+          pageSize: Math.min(query.pageSize ?? 50, 200),
+          items: [],
+        };
       andClauses.push({
         OR: [
           { items: { some: { productId: { in: ids } } } },
@@ -135,26 +142,31 @@ export class ShipmentsService {
       });
     }
     if (andClauses.length) where.AND = andClauses;
-    const rows = await this.prisma.salesOrder.findMany({
-      where,
-      // 按款倒查按下单时间正序（到货拆包按先进先出处理），其余按最近更新
-      orderBy: style ? { orderedAt: 'asc' } : { updatedAt: 'desc' },
-      include: {
-        items: { orderBy: { sortOrder: 'asc' } },
-        logisticsLegs: {
-          where: { legType: 'outbound', status: { not: 'CANCELLED' } },
-          orderBy: { createdAt: 'desc' },
-          take: 1,
+    const page = query.page ?? 1;
+    const pageSize = Math.min(query.pageSize ?? 50, 200);
+    const [total, rows] = await this.prisma.$transaction([
+      this.prisma.salesOrder.count({ where }),
+      this.prisma.salesOrder.findMany({
+        where,
+        // 按款倒查按下单时间正序（到货拆包按先进先出处理），其余按最近更新
+        orderBy: style ? { orderedAt: 'asc' } : { updatedAt: 'desc' },
+        skip: (page - 1) * pageSize,
+        take: pageSize,
+        include: {
+          items: { orderBy: { sortOrder: 'asc' } },
+          logisticsLegs: {
+            where: { legType: 'outbound', status: { not: 'CANCELLED' } },
+            orderBy: { createdAt: 'desc' },
+            take: 1,
+          },
         },
-        receivingQcs: {
-          orderBy: { createdAt: 'desc' },
-          take: 1,
-        },
-      },
-    });
+      }),
+    ]);
     const thr = await this.stallThresholdHours();
     return {
-      total: rows.length,
+      total,
+      page,
+      pageSize,
       items: rows.map((row) => this.toItem(row, thr)),
     };
   }
@@ -174,6 +186,7 @@ export class ShipmentsService {
             OrderStatus.QC_PASSED,
             OrderStatus.QC_FAILED,
             OrderStatus.STALL_PREPARING,
+            OrderStatus.PARTIALLY_SHIPPED,
           ],
         },
         OR: [
@@ -187,10 +200,6 @@ export class ShipmentsService {
         items: { orderBy: { sortOrder: 'asc' } },
         logisticsLegs: {
           where: { legType: 'outbound', status: { not: 'CANCELLED' } },
-          orderBy: { createdAt: 'desc' },
-          take: 1,
-        },
-        receivingQcs: {
           orderBy: { createdAt: 'desc' },
           take: 1,
         },
@@ -225,6 +234,7 @@ export class ShipmentsService {
               OrderStatus.QC_PASSED,
               OrderStatus.QC_FAILED,
               OrderStatus.STALL_PREPARING,
+              OrderStatus.PARTIALLY_SHIPPED,
             ],
           },
         },
@@ -253,10 +263,6 @@ export class ShipmentsService {
           orderBy: { createdAt: 'desc' },
           take: 1,
         },
-        receivingQcs: {
-          orderBy: { createdAt: 'desc' },
-          take: 1,
-        },
       },
     });
     if (!row) throw new NotFoundException('订单不存在');
@@ -280,9 +286,26 @@ export class ShipmentsService {
     const remainingOf = (l: { quantity: number; shippedQty: number }) =>
       Math.max(0, l.quantity - l.shippedQty);
 
-    let shippedTotal = 0;
+    const receiverSnapshot = JSON.stringify({
+      name: order.receiverName,
+      phone: order.receiverPhone,
+      province: order.province,
+      city: order.city,
+      district: order.district,
+      address: order.address,
+    });
+    const checklist = JSON.stringify(dto.checklist);
+    const shippedAt = dto.shippedAt ?? new Date();
+
     await this.prisma.$transaction(
       async (tx) => {
+        const current = await tx.salesOrder.findUnique({ where: { id: orderId } });
+        if (!current) throw new NotFoundException('订单不存在');
+        if (!SHIPPABLE.includes(current.status as OrderStatus)) {
+          throw new BadRequestException(
+            '仅「档口备货中 / 部分发货」的订单可对客发货',
+          );
+        }
         let lines = await tx.salesOrderItem.findMany({
           where: { orderId },
           orderBy: { sortOrder: 'asc' },
@@ -345,100 +368,111 @@ export class ShipmentsService {
             data: { shippedQty: { increment: u.quantity } },
           });
         }
-        shippedTotal = total;
+        // 明细此时已物化并累加完本次件数，是重算报价的唯一事实源
+        const after = await tx.salesOrderItem.findMany({ where: { orderId } });
+
+        // 发货入口也允许改运费：运费变了报价必须按「明细合计 + 新运费」同步重算
+        if (dto.freight !== undefined) {
+          const goods = after.reduce(
+            (sum, l) => sum + l.dropshipPrice * l.quantity,
+            0,
+          );
+          await tx.salesOrder.update({
+            where: { id: orderId },
+            data: {
+              freight: dto.freight,
+              quoteAmount: Number((goods + dto.freight).toFixed(2)),
+            },
+          });
+        }
+
+        // 同单只保留一条有效出港物流：多次部分发货沿用同一条，交寄时间取最后一次
+        const active = await tx.logisticsLeg.findFirst({
+          where: { orderId, legType: 'outbound', status: { not: 'CANCELLED' } },
+          orderBy: { createdAt: 'desc' },
+        });
+        if (active) {
+          await tx.logisticsLeg.update({
+            where: { id: active.id },
+            data: {
+              expressCompany: dto.expressCompany ?? active.expressCompany,
+              trackingNo: dto.trackingNo ?? active.trackingNo,
+              labelPhoto: dto.labelPhoto ?? active.labelPhoto,
+              note: dto.note ?? active.note,
+              shippedAt,
+              receivedAt: null,
+              status: 'SHIPPED',
+              notified: false,
+            },
+          });
+        } else {
+          await tx.logisticsLeg.create({
+            data: {
+              orderId,
+              legType: 'outbound',
+              expressCompany: dto.expressCompany,
+              trackingNo: dto.trackingNo,
+              shippedAt,
+              status: 'SHIPPED',
+              labelPhoto: dto.labelPhoto,
+              note: dto.note,
+              receiverSnapshot,
+              checklist,
+              notified: false,
+            },
+          });
+        }
+
+        // 缺货已退款的款不算“待发”，避免订单永远停在部分发货
+        const effective = after.filter((l) => !l.refundedAt);
+        const allShipped =
+          effective.length > 0 &&
+          effective.every((l) => l.shippedQty >= l.quantity);
+        const to = allShipped
+          ? OrderStatus.SHIPPED
+          : OrderStatus.PARTIALLY_SHIPPED;
+        const note = allShipped
+          ? `对客发货：共 ${total} 件`
+          : `部分发货：本次 ${total} 件，剩余 ${effective.reduce(
+              (s, l) => s + remainingOf(l),
+              0,
+            )} 件未发`;
+
+        if (current.status === to) {
+          await tx.orderLog.create({
+            data: {
+              orderId,
+              toStatus: current.status,
+              action: 'SHIP',
+              operator,
+              note,
+            },
+          });
+        } else {
+          if (!canTransition(current.status as OrderStatus, to)) {
+            throw new BadRequestException(
+              `不允许从「${ORDER_STATUS_LABEL[current.status as OrderStatus]}」流转到「${ORDER_STATUS_LABEL[to]}」`,
+            );
+          }
+          await tx.salesOrder.update({
+            where: { id: orderId },
+            data: {
+              status: to,
+              logs: {
+                create: {
+                  fromStatus: current.status,
+                  toStatus: to,
+                  action: 'SHIP',
+                  operator,
+                  note,
+                },
+              },
+            },
+          });
+        }
       },
       { timeout: 20000 },
     );
-
-    const receiverSnapshot = JSON.stringify({
-      name: order.receiverName,
-      phone: order.receiverPhone,
-      province: order.province,
-      city: order.city,
-      district: order.district,
-      address: order.address,
-    });
-
-    const checklist = JSON.stringify(dto.checklist);
-    const shippedAt = dto.shippedAt ?? new Date();
-
-    // 明细此时已物化并累加完本次件数，是重算报价的唯一事实源
-    const after = await this.prisma.salesOrderItem.findMany({
-      where: { orderId },
-    });
-
-    // 发货入口也允许改运费：运费变了报价必须按「明细合计 + 新运费」同步重算，
-    // 否则同一订单会出现报价≠明细合计的脱节（与建单/编辑口径一致）。
-    if (dto.freight !== undefined) {
-      const goods = after.reduce(
-        (sum, l) => sum + l.dropshipPrice * l.quantity,
-        0,
-      );
-      await this.prisma.salesOrder.update({
-        where: { id: orderId },
-        data: {
-          freight: dto.freight,
-          quoteAmount: Number((goods + dto.freight).toFixed(2)),
-        },
-      });
-    }
-
-    // 同单只保留一条有效出港物流：多次部分发货沿用同一条，交寄时间取最后一次
-    const active = await this.prisma.logisticsLeg.findFirst({
-      where: { orderId, legType: 'outbound', status: { not: 'CANCELLED' } },
-      orderBy: { createdAt: 'desc' },
-    });
-    if (active) {
-      await this.prisma.logisticsLeg.update({
-        where: { id: active.id },
-        data: {
-          expressCompany: dto.expressCompany ?? active.expressCompany,
-          trackingNo: dto.trackingNo ?? active.trackingNo,
-          labelPhoto: dto.labelPhoto ?? active.labelPhoto,
-          note: dto.note ?? active.note,
-          shippedAt,
-          // 补发新包裹：清掉上一包签收标记，重新算在途
-          receivedAt: null,
-          status: 'SHIPPED',
-          notified: false,
-        },
-      });
-    } else {
-      await this.prisma.logisticsLeg.create({
-        data: {
-          orderId,
-          legType: 'outbound',
-          expressCompany: dto.expressCompany,
-          trackingNo: dto.trackingNo,
-          shippedAt,
-          status: 'SHIPPED',
-          labelPhoto: dto.labelPhoto,
-          note: dto.note,
-          receiverSnapshot,
-          checklist,
-          notified: false,
-        },
-      });
-    }
-
-    // 缺货已退款的款不算“待发”，避免订单永远停在部分发货
-    const effective = after.filter((l) => !l.refundedAt);
-    const allShipped =
-      effective.length > 0 &&
-      effective.every((l) => l.shippedQty >= l.quantity);
-    const to = allShipped ? OrderStatus.SHIPPED : OrderStatus.PARTIALLY_SHIPPED;
-    const note = allShipped
-      ? `对客发货：共 ${shippedTotal} 件`
-      : `部分发货：本次 ${shippedTotal} 件，剩余 ${effective.reduce(
-          (s, l) => s + remainingOf(l),
-          0,
-        )} 件未发`;
-
-    if (order.status === to) {
-      await this.flow.logOnly(orderId, 'SHIP', operator, note);
-    } else {
-      await this.flow.transition(orderId, to, 'SHIP', operator, note);
-    }
 
     return this.detail(orderId);
   }
@@ -603,46 +637,67 @@ export class ShipmentsService {
         '仅「已发货 / 部分发货 / 物流异常」可撤回发货',
       );
     }
-    const leg = await this.mustGetOutbound(orderId);
-    if (leg.receivedAt) {
-      throw new BadRequestException('已签收的订单不可撤回发货');
-    }
-    await this.prisma.logisticsLeg.update({
-      where: { id: leg.id },
-      data: { status: 'CANCELLED' },
+    await this.prisma.$transaction(async (tx) => {
+      const current = await tx.salesOrder.findUnique({ where: { id: orderId } });
+      if (!current) throw new NotFoundException('订单不存在');
+      const leg = await tx.logisticsLeg.findFirst({
+        where: { orderId, legType: 'outbound', status: { not: 'CANCELLED' } },
+        orderBy: { createdAt: 'desc' },
+      });
+      if (!leg) throw new NotFoundException('未找到对客发货物流记录');
+      if (leg.receivedAt) {
+        throw new BadRequestException('已签收的订单不可撤回发货');
+      }
+      await tx.logisticsLeg.update({
+        where: { id: leg.id },
+        data: { status: 'CANCELLED' },
+      });
+      // 整单撤回：已发件数清零，回到「一件都没发」
+      await tx.salesOrderItem.updateMany({
+        where: { orderId },
+        data: { shippedQty: 0 },
+      });
+      // 回退到本批发货前的状态（取上一次撤回之后的第一条发货日志）
+      const lastUnship = await tx.orderLog.findFirst({
+        where: { orderId, action: 'UNSHIP' },
+        orderBy: { id: 'desc' },
+        select: { id: true },
+      });
+      const firstShip = await tx.orderLog.findFirst({
+        where: {
+          orderId,
+          action: 'SHIP',
+          ...(lastUnship ? { id: { gt: lastUnship.id } } : {}),
+        },
+        orderBy: { id: 'asc' },
+        select: { fromStatus: true },
+      });
+      const from = firstShip?.fromStatus as OrderStatus | undefined;
+      const backTo =
+        from && from !== OrderStatus.PARTIALLY_SHIPPED && SHIPPABLE.includes(from)
+          ? from
+          : OrderStatus.STALL_PREPARING;
+      if (!canTransition(current.status as OrderStatus, backTo)) {
+        throw new BadRequestException(
+          `不允许从「${ORDER_STATUS_LABEL[current.status as OrderStatus]}」流转到「${ORDER_STATUS_LABEL[backTo]}」`,
+        );
+      }
+      await tx.salesOrder.update({
+        where: { id: orderId },
+        data: {
+          status: backTo,
+          logs: {
+            create: {
+              fromStatus: current.status,
+              toStatus: backTo,
+              action: 'UNSHIP',
+              operator,
+              note: note ?? '撤回发货，退回档口备货中（已发件数清零）',
+            },
+          },
+        },
+      });
     });
-    // 整单撤回：已发件数清零，回到「一件都没发」
-    await this.prisma.salesOrderItem.updateMany({
-      where: { orderId },
-      data: { shippedQty: 0 },
-    });
-    // 回退到本批发货前的状态（取上一次撤回之后的第一条发货日志）
-    const lastUnship = await this.prisma.orderLog.findFirst({
-      where: { orderId, action: 'UNSHIP' },
-      orderBy: { id: 'desc' },
-      select: { id: true },
-    });
-    const firstShip = await this.prisma.orderLog.findFirst({
-      where: {
-        orderId,
-        action: 'SHIP',
-        ...(lastUnship ? { id: { gt: lastUnship.id } } : {}),
-      },
-      orderBy: { id: 'asc' },
-      select: { fromStatus: true },
-    });
-    const from = firstShip?.fromStatus as OrderStatus | undefined;
-    const backTo =
-      from && from !== OrderStatus.PARTIALLY_SHIPPED && SHIPPABLE.includes(from)
-        ? from
-        : OrderStatus.STALL_PREPARING;
-    await this.flow.transition(
-      orderId,
-      backTo,
-      'UNSHIP',
-      operator,
-      note ?? '撤回发货，退回档口备货中（已发件数清零）',
-    );
     return this.detail(orderId);
   }
 
@@ -702,13 +757,6 @@ export class ShipmentsService {
         receiverSnapshot: string | null;
         checklist: string | null;
         note: string | null;
-      }>;
-      receivingQcs: Array<{
-        id: number;
-        result: string;
-        actualColor: string | null;
-        actualSize: string | null;
-        actualQuantity: number | null;
       }>;
     },
     stallHours = 48,
@@ -815,7 +863,6 @@ export class ShipmentsService {
           }
         : null,
       shipChecklist: checklist,
-      qc: row.receivingQcs[0] ?? null,
     };
   }
 }

@@ -42,6 +42,7 @@ import { basename, dirname, extname, isAbsolute, join, resolve } from 'node:path
 import { AdminGuard } from '../auth/admin.guard.js';
 import { JwtAuthGuard } from '../auth/jwt-auth.guard.js';
 import { PrismaService } from '../prisma/prisma.service.js';
+import { MaintenanceService } from '../shared/maintenance/maintenance.service.js';
 import { ORDER_STATUS_LABEL, OrderStatus } from '../shared/order-state/order-status.js';
 import { csvRowsToObjects, parseCsv } from './csv.parser.js';
 
@@ -101,6 +102,23 @@ const BACKUP_KEEP_COUNT = 5;
 const SNAPSHOT_NAME_RE = /^shipping-\d{8}-\d{6}(?:-\d+)?\.db$/;
 /** 必须存在的关键表：缺任一表说明不是本系统的完整库，恢复前直接拒绝 */
 const CRITICAL_TABLES = ['User', 'SalesOrder', 'SalesOrderItem', 'PickupRecord'] as const;
+/**
+ * 关键列：恢复只校验表存在还不够。旧备份缺新列时，Prisma 查询会直接 P2022
+ * （如 User.tokenVersion 缺失会让登录 500），因此在替换当前库之前就拒绝。
+ */
+const REQUIRED_COLUMNS: Record<string, readonly string[]> = {
+  User: ['tokenVersion'],
+  SalesOrder: ['refundType', 'refundAmount', 'refundedAt'],
+  SalesOrderItem: [
+    'shippedQty',
+    'costPrice',
+    'arrivedAt',
+    'shortageAt',
+    'refundedAt',
+    'refundAmount',
+  ],
+  PickupRecord: ['pickedQty', 'address2'],
+};
 /** 统一前后端口径的恢复成功说明：连接已在服务内重建，无需重启容器 */
 const RESTORE_NOTE = '恢复成功，数据库连接已重建，无需重启容器';
 
@@ -173,6 +191,23 @@ async function listTables(client: PrismaClient): Promise<string[]> {
   return rows.map((r) => r.name);
 }
 
+/** 校验关键列是否齐全；返回缺失的 "表.列" 列表 */
+async function missingRequiredColumns(
+  client: PrismaClient,
+): Promise<string[]> {
+  const missing: string[] = [];
+  for (const [table, columns] of Object.entries(REQUIRED_COLUMNS)) {
+    const rows = await client.$queryRawUnsafe<Array<{ name: string }>>(
+      `PRAGMA table_info("${table}")`,
+    );
+    const existing = new Set(rows.map((r) => r.name));
+    for (const column of columns) {
+      if (!existing.has(column)) missing.push(`${table}.${column}`);
+    }
+  }
+  return missing;
+}
+
 /**
  * 恢复前校验上传库（独立只读连接，不触碰当前活动库）：
  * 1) PRAGMA integrity_check 必须返回 ok；2) 关键表必须齐全。
@@ -192,6 +227,13 @@ async function inspectRestoreCandidate(filePath: string): Promise<void> {
     if (missing.length) {
       throw new BadRequestException(
         `数据库缺少关键表：${missing.join('、')}，请确认上传的是本系统的完整数据库备份`,
+      );
+    }
+    const missingColumns = await missingRequiredColumns(probe);
+    if (missingColumns.length) {
+      throw new BadRequestException(
+        `数据库缺少必要列：${missingColumns.join('、')}。该备份版本过旧，` +
+          '请先用当前版本启动并执行 prisma db push 升级备份库后再恢复，避免恢复后登录/业务接口 500',
       );
     }
   } catch (error) {
@@ -225,7 +267,12 @@ function removeSqliteSidecars(dbPath: string): void {
 
 function csvEscape(v: unknown): string {
   if (v === null || v === undefined) return '';
-  const s = String(v);
+  const s =
+    v instanceof Date
+      ? v.toISOString()
+      : typeof v === 'object'
+        ? JSON.stringify(v)
+        : String(v as string | number | boolean | bigint);
   return /[",\n\r]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
 }
 
@@ -244,6 +291,7 @@ export class SystemController {
   constructor(
     private readonly prisma: PrismaService,
     private readonly config: ConfigService,
+    private readonly maintenance: MaintenanceService,
   ) {}
 
   /** 批量导入 CSV：按表头映射批量新建，返回成功/跳过条数。导出文件可直接再导入（订单为新建初始单） */
@@ -263,6 +311,10 @@ export class SystemController {
       if (v === undefined || v === '') return undefined;
       const n = Number(v);
       return Number.isFinite(n) ? n : undefined;
+    };
+    const nonNegative = (v: string | undefined): number | undefined => {
+      const n = num(v);
+      return n !== undefined && n >= 0 ? n : undefined;
     };
     const text = (v: string | undefined): string | undefined =>
       v && v.trim() !== '' ? v.trim() : undefined;
@@ -299,6 +351,16 @@ export class SystemController {
         for (const r of rows) {
           const name = text(r['款名']);
           if (!name) { skipped++; continue; }
+          const costPrice = nonNegative(r['档口价']);
+          const dropshipPrice = nonNegative(r['代发价']);
+          if (
+            (r['档口价'] && costPrice === undefined) ||
+            (r['代发价'] && dropshipPrice === undefined)
+          ) {
+            skipped++;
+            if (errors.length < 5) errors.push(`商品「${name}」价格非法`);
+            continue;
+          }
           try {
             await this.prisma.product.create({
               data: {
@@ -306,8 +368,8 @@ export class SystemController {
                 sourcePlace: text(r['货源地']),
                 category: text(r['分类']),
                 material: text(r['材质']),
-                costPrice: num(r['档口价']) ?? 0,
-                dropshipPrice: num(r['代发价']) ?? 0,
+                costPrice: costPrice ?? 0,
+                dropshipPrice: dropshipPrice ?? 0,
                 colorList: text(r['颜色']),
                 sizeList: text(r['尺码']),
                 status: text(r['状态']) ?? 'active',
@@ -324,6 +386,18 @@ export class SystemController {
           const productName = text(r['款名']);
           const receiverPhone = text(r['电话']);
           if (!productName || !receiverPhone) { skipped++; continue; }
+          const quantity = nonNegative(r['数量']);
+          const dropshipPrice = nonNegative(r['代发价']);
+          const quoteAmount = nonNegative(r['代购报价']);
+          if (
+            (r['数量'] && (quantity === undefined || quantity < 1)) ||
+            (r['代发价'] && dropshipPrice === undefined) ||
+            (r['代购报价'] && quoteAmount === undefined)
+          ) {
+            skipped++;
+            if (errors.length < 5) errors.push(`订单「${productName}」数量/价格非法`);
+            continue;
+          }
           try {
             await this.prisma.salesOrder.create({
               data: {
@@ -333,9 +407,9 @@ export class SystemController {
                 productName,
                 color: text(r['颜色']) ?? '',
                 size: text(r['尺码']) ?? '',
-                quantity: num(r['数量']) ?? 1,
-                dropshipPrice: num(r['代发价']) ?? 0,
-                quoteAmount: num(r['代购报价']) ?? 0,
+                quantity: quantity ?? 1,
+                dropshipPrice: dropshipPrice ?? 0,
+                quoteAmount: quoteAmount ?? 0,
                 wechatName: text(r['微信名']),
                 receiverName: text(r['收件人']) ?? '',
                 receiverPhone,
@@ -372,6 +446,39 @@ export class SystemController {
     if (kind === 'orders') {
       const rows = await this.prisma.salesOrder.findMany({
         orderBy: { id: 'desc' },
+        include: { items: { orderBy: { sortOrder: 'asc' } } },
+      });
+      // 多款订单按明细展开为多行，避免导出后只剩首款
+      const exportRows = rows.flatMap((r) => {
+        const lines = r.items.length
+          ? r.items
+          : [
+              {
+                productName: r.productName,
+                color: r.color,
+                size: r.size,
+                quantity: r.quantity,
+                dropshipPrice: r.dropshipPrice,
+              },
+            ];
+        return lines.map((it) => [
+          r.orderNo,
+          (ORDER_STATUS_LABEL as Record<string, string>)[r.status] ?? r.status,
+          it.productName,
+          it.color,
+          it.size,
+          it.quantity,
+          it.dropshipPrice,
+          r.quoteAmount,
+          r.wechatName,
+          r.receiverName,
+          r.receiverPhone,
+          r.province,
+          r.city,
+          r.district,
+          r.address,
+          r.createdAt.toISOString(),
+        ]);
       });
       csv = toCsv(
         [
@@ -392,24 +499,7 @@ export class SystemController {
           '详细地址',
           '创建时间',
         ],
-        rows.map((r) => [
-          r.orderNo,
-          (ORDER_STATUS_LABEL as Record<string, string>)[r.status] ?? r.status,
-          r.productName,
-          r.color,
-          r.size,
-          r.quantity,
-          r.dropshipPrice,
-          r.quoteAmount,
-          r.wechatName,
-          r.receiverName,
-          r.receiverPhone,
-          r.province,
-          r.city,
-          r.district,
-          r.address,
-          r.createdAt.toISOString(),
-        ]),
+        exportRows,
       );
     } else if (kind === 'products') {
       const rows = await this.prisma.product.findMany({ orderBy: { id: 'desc' } });
@@ -524,6 +614,7 @@ export class SystemController {
       throw new ConflictException('恢复进行中，请稍后再试');
     }
     this.restoreInProgress = true;
+    this.maintenance.begin('数据库恢复中');
 
     const dbPath = resolveDbPath(this.config);
     const newPath = `${dbPath}.new`;
@@ -601,6 +692,7 @@ export class SystemController {
       };
     } finally {
       this.restoreInProgress = false;
+      this.maintenance.end();
       rmSync(uploadedPath, { force: true });
       rmSync(newPath, { force: true });
       rmSync(rollbackTmpPath, { force: true });
@@ -623,6 +715,12 @@ export class SystemController {
     if (missing.length) {
       throw new Error(`恢复后数据库缺少关键表：${missing.join('、')}`);
     }
+    const missingColumns = await missingRequiredColumns(this.prisma);
+    if (missingColumns.length) {
+      throw new Error(
+        `恢复后数据库缺少必要列：${missingColumns.join('、')}`,
+      );
+    }
     await this.prisma.ensureSchema();
   }
 
@@ -641,6 +739,8 @@ export class SystemController {
             { receiverName: like },
             { receiverPhone: like },
             { productName: like },
+            // 多款订单第 2 款起只在明细里
+            { items: { some: { productName: like } } },
           ],
         },
         take: 5,
@@ -750,28 +850,55 @@ export class SystemController {
           in: [OrderStatus.STALL_PREPARING, OrderStatus.ARRIVED, OrderStatus.QC_PASSED],
         },
       },
-      select: { productName: true, status: true, quantity: true },
+      select: {
+        productName: true,
+        status: true,
+        quantity: true,
+        items: {
+          select: {
+            productName: true,
+            quantity: true,
+            shippedQty: true,
+            refundedAt: true,
+          },
+        },
+      },
     });
     const map = new Map<
       string,
       { productName: string; onOrder: number; pendingQc: number; ready: number }
     >();
     for (const r of rows) {
-      const e =
-        map.get(r.productName) ??
-        {
-          productName: r.productName,
-          onOrder: 0,
-          pendingQc: 0,
-          ready: 0,
-        };
-      if (r.status === OrderStatus.STALL_PREPARING) e.onOrder += r.quantity;
-      else if (
-        r.status === OrderStatus.ARRIVED ||
-        r.status === OrderStatus.QC_PASSED
-      )
-        e.ready += r.quantity;
-      map.set(r.productName, e);
+      const lines = r.items.length
+        ? r.items
+        : [
+            {
+              productName: r.productName,
+              quantity: r.quantity,
+              shippedQty: 0,
+              refundedAt: null,
+            },
+          ];
+      for (const line of lines) {
+        if (line.refundedAt) continue;
+        const remaining = Math.max(0, line.quantity - line.shippedQty);
+        if (remaining <= 0) continue;
+        const e =
+          map.get(line.productName) ??
+          {
+            productName: line.productName,
+            onOrder: 0,
+            pendingQc: 0,
+            ready: 0,
+          };
+        if (r.status === OrderStatus.STALL_PREPARING) e.onOrder += remaining;
+        else if (
+          r.status === OrderStatus.ARRIVED ||
+          r.status === OrderStatus.QC_PASSED
+        )
+          e.ready += remaining;
+        map.set(line.productName, e);
+      }
     }
     const items = [...map.values()].sort((a, b) => b.onOrder + b.pendingQc + b.ready - (a.onOrder + a.pendingQc + a.ready));
     return {

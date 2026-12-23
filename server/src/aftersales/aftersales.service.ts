@@ -107,29 +107,41 @@ export class AftersalesService {
         { order: { wechatName: { contains: query.q } } },
       ];
     }
-    const rows = await this.prisma.aftersale.findMany({
-      where,
-      orderBy: { createdAt: 'desc' },
-      include: {
-        order: {
-          select: {
-            id: true,
-            orderNo: true,
-            status: true,
-            productName: true,
-            color: true,
-            size: true,
-            quantity: true,
-            dropshipPrice: true,
-            quoteAmount: true,
-            receiverName: true,
-            wechatName: true,
+    const page = query.page && query.page > 0 ? query.page : 1;
+    const pageSize =
+      query.pageSize && query.pageSize > 0
+        ? Math.min(query.pageSize, 200)
+        : 20;
+    const [total, rows] = await this.prisma.$transaction([
+      this.prisma.aftersale.count({ where }),
+      this.prisma.aftersale.findMany({
+        where,
+        orderBy: { createdAt: 'desc' },
+        skip: (page - 1) * pageSize,
+        take: pageSize,
+        include: {
+          order: {
+            select: {
+              id: true,
+              orderNo: true,
+              status: true,
+              productName: true,
+              color: true,
+              size: true,
+              quantity: true,
+              dropshipPrice: true,
+              quoteAmount: true,
+              receiverName: true,
+              wechatName: true,
+            },
           },
         },
-      },
-    });
+      }),
+    ]);
     return {
-      total: rows.length,
+      total,
+      page,
+      pageSize,
       items: rows.map((r) => this.toItem(r)),
     };
   }

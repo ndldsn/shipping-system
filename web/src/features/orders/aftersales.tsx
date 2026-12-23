@@ -84,6 +84,11 @@ export function AftersalesPage() {
   const qc = useQueryClient()
   const [status, setStatus] = useState('')
   const [q, setQ] = useState('')
+  const [pageSize, setPageSize] = useState(20)
+  const filterKey = JSON.stringify([status, q, pageSize])
+  const [pager, setPager] = useState({ key: filterKey, page: 1 })
+  const page = pager.key === filterKey ? pager.page : 1
+  const setPage = (next: number) => setPager({ key: filterKey, page: next })
 
   // 开售后
   const [createOpen, setCreateOpen] = useState(false)
@@ -110,8 +115,14 @@ export function AftersalesPage() {
   const [handlerNote, setHandlerNote] = useState('')
 
   const { data, isLoading } = useQuery({
-    queryKey: ['aftersales', status, q],
-    queryFn: () => fetchAftersales({ status: status || undefined, q: q || undefined }),
+    queryKey: ['aftersales', status, q, page, pageSize],
+    queryFn: () =>
+      fetchAftersales({
+        status: status || undefined,
+        q: q || undefined,
+        page,
+        pageSize,
+      }),
   })
 
   const { data: eligible } = useQuery({
@@ -392,6 +403,43 @@ export function AftersalesPage() {
             ))}
           </TableBody>
         </Table>
+      </div>
+
+      <div className='flex flex-wrap items-center justify-between gap-2'>
+        <p className='text-xs text-muted-foreground'>
+          共 {data?.total ?? 0} 条 · 第 {page} /{' '}
+          {Math.max(1, Math.ceil((data?.total ?? 0) / pageSize))} 页
+        </p>
+        <div className='flex items-center gap-2'>
+          <Select
+            value={String(pageSize)}
+            onValueChange={(v) => setPageSize(Number(v))}
+          >
+            <SelectTrigger className='h-8 w-[92px]'>
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              <SelectItem value='20'>20 条/页</SelectItem>
+              <SelectItem value='50'>50 条/页</SelectItem>
+            </SelectContent>
+          </Select>
+          <Button
+            variant='outline'
+            size='sm'
+            disabled={page <= 1}
+            onClick={() => setPage(page - 1)}
+          >
+            上一页
+          </Button>
+          <Button
+            variant='outline'
+            size='sm'
+            disabled={page >= Math.max(1, Math.ceil((data?.total ?? 0) / pageSize))}
+            onClick={() => setPage(page + 1)}
+          >
+            下一页
+          </Button>
+        </div>
       </div>
 
       {/* 开售后单 */}

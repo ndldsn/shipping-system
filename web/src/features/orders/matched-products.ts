@@ -1,6 +1,6 @@
 import type { Product } from '@/lib/api'
 
-export type MatchViewState = 'loading' | 'ready' | 'empty' | 'error'
+type MatchViewState = 'loading' | 'ready' | 'empty' | 'error'
 
 /** 查询结果带上条件快照，用于识别乱序返回的过期响应 */
 export interface MatchQueryResult {
@@ -8,7 +8,7 @@ export interface MatchQueryResult {
   items: Product[]
 }
 
-export interface MatchView {
+interface MatchView {
   items: Product[]
   state: MatchViewState
 }

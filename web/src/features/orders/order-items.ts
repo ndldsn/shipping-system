@@ -14,7 +14,7 @@ export interface OrderItemLine {
   held?: boolean
 }
 
-export type ItemInput = Omit<OrderItemLine, 'key'>
+type ItemInput = Omit<OrderItemLine, 'key'>
 
 /**
  * 表单 number 输入框在用户手动输入后，react-hook-form 存的是字符串（如 "1"）。

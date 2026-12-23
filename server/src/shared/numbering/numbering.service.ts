@@ -1,9 +1,9 @@
 import { Injectable } from '@nestjs/common';
-import { Prisma, PrismaClient } from '@prisma/client';
+import { Prisma } from '@prisma/client';
 import { PrismaService } from '../../prisma/prisma.service.js';
 
 /** 支持普通客户端与事务客户端，批量建单时在同一事务内取号可看到前一条已写入的单号 */
-type NumberingClient = PrismaClient | Prisma.TransactionClient;
+type NumberingClient = PrismaService | Prisma.TransactionClient;
 
 @Injectable()
 export class NumberingService {

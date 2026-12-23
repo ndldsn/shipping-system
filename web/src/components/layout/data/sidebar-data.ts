@@ -1,11 +1,7 @@
 import {
   LayoutDashboard,
-  Monitor,
-  Bell,
   Palette,
   Settings,
-  Wrench,
-  UserCog,
   ClipboardList,
   Wallet,
   Send,
@@ -20,6 +16,7 @@ import {
   SlidersHorizontal,
   KeyRound,
   PackageCheck,
+  DatabaseBackup,
 } from 'lucide-react'
 import { type SidebarData } from '../types'
 
@@ -31,9 +28,9 @@ export const sidebarData: SidebarData = {
   },
   teams: [
     {
-      name: 'Ale Studio',
+      name: '出货管理系统',
       logo: Command,
-      plan: 'Ale Studio',
+      plan: '代发 / 出货',
     },
   ],
   navGroups: [
@@ -125,16 +122,6 @@ export const sidebarData: SidebarData = {
           icon: Settings,
           items: [
             {
-              title: '个人资料',
-              url: '/settings',
-              icon: UserCog,
-            },
-            {
-              title: '账号',
-              url: '/settings/account',
-              icon: Wrench,
-            },
-            {
               title: '安全',
               url: '/settings/security',
               icon: KeyRound,
@@ -145,19 +132,14 @@ export const sidebarData: SidebarData = {
               icon: Palette,
             },
             {
-              title: '通知',
-              url: '/settings/notifications',
-              icon: Bell,
-            },
-            {
-              title: '显示',
-              url: '/settings/display',
-              icon: Monitor,
-            },
-            {
               title: '系统参数',
               url: '/settings/system',
               icon: SlidersHorizontal,
+            },
+            {
+              title: '备份与恢复',
+              url: '/settings/backup',
+              icon: DatabaseBackup,
             },
           ],
         },

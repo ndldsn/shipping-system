@@ -122,7 +122,7 @@ export function DailyBoard() {
       </Card>
 
       {/* KPI */}
-      <div className='grid grid-cols-2 gap-3 md:grid-cols-4 xl:grid-cols-7'>
+      <div className='grid grid-cols-2 gap-3 md:grid-cols-4 xl:grid-cols-8'>
         <KpiCard label='今日新单' value={data?.kpi.todayNewOrders ?? 0} />
         <KpiCard
           label='今日金额'
@@ -136,6 +136,7 @@ export function DailyBoard() {
           value={data?.kpi.exceptions ?? 0}
           danger={(data?.kpi.exceptions ?? 0) > 0}
         />
+        <KpiCard label='待回访' value={data?.kpi.revisitDue ?? 0} />
         <KpiCard
           label='今日毛利'
           value={`¥${(data?.kpi.todayProfit ?? 0).toFixed(0)}`}
@@ -146,7 +147,7 @@ export function DailyBoard() {
       {/* 待办三列 */}
       <div>
         <h2 className='mb-2 text-sm font-medium text-muted-foreground'>待办三列</h2>
-        <div className='grid gap-3 md:grid-cols-3'>
+        <div className='grid gap-3 md:grid-cols-4'>
           <TodoColumn title='待确认' items={data?.todos.pendingConfirm ?? []} />
           <TodoColumn
             title='备货中（待发货）'
@@ -157,6 +158,11 @@ export function DailyBoard() {
             title='异常 / 售后'
             items={data?.todos.exceptions ?? []}
             tone='danger'
+          />
+          <TodoColumn
+            title='待回访'
+            items={data?.todos.revisitDue ?? []}
+            tone='warn'
           />
         </div>
       </div>
@@ -176,6 +182,7 @@ export function DailyBoard() {
               <Tooltip />
               <Legend />
               <Bar yAxisId='left' dataKey='orders' name='订单量' fill='var(--color-primary, #5b5bd6)' radius={2} />
+              <Bar yAxisId='right' dataKey='amount' name='金额（元）' fill='#22c55e' radius={2} />
             </BarChart>
           </ResponsiveContainer>
         </CardContent>

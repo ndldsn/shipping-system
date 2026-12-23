@@ -19,7 +19,8 @@
 ```bash
 pnpm install
 cp .env.example .env          # 默认值可直接跑本地开发
-npx prisma db push            # 项目无 migrations，用 db push 同步表结构
+pnpm exec prisma generate     # 生成 Prisma Client
+node scripts/migrate.mjs      # 应用 migrations；老库会自动接管并补齐结构
 node scripts/seed.mjs         # 初始化管理员 admin / admin123
 pnpm start:dev                # http://localhost:3000/api
 ```
@@ -69,15 +70,15 @@ src/
 
 ## 数据库
 
-`prisma/schema.prisma` 定义 20 个模型。**本项目不使用 migrations**，改 schema 后用：
+`prisma/schema.prisma` 定义 20 个模型。迁移在 `prisma/migrations/`（`0_init` 为基线），改 schema 后用：
 
 ```bash
-npx prisma db push
+node scripts/migrate.mjs
 ```
 
-Docker 镜像启动时会自动执行 `prisma db push --skip-generate`（见 `Dockerfile`），所以线上随容器启动自动同步表结构。一次性数据修复写成 `scripts/*.mjs`，需手动执行。
+Docker 镜像启动时会自动执行 `scripts/migrate.mjs`（见 `Dockerfile`）：空库直接 `migrate deploy`，老库会先 `db push` 再接管基线。一次性数据修复写成 `scripts/*.mjs`，需手动执行。
 
-> ⚠️ SQLite 删除列会重建整张表。**删除或修改字段前务必先备份 `prisma/dev.db`**，再执行 `db push`，之后核对各表行数与接口回归。
+> ⚠️ SQLite 删除列会重建整张表。**删除或修改字段前务必先备份 `prisma/dev.db`**，再执行迁移，之后核对各表行数与接口回归。
 
 ## 与前端对接
 
@@ -87,13 +88,7 @@ Docker 镜像启动时会自动执行 `prisma db push --skip-generate`（见 `Do
 
 生产用 Docker Compose 部署，服务器只拉镜像不构建。完整步骤见 `../docs/DEPLOY.md`。
 
-`package.json` 里的 `deploy` 脚本和 `@nestjs/mau` 依赖是脚手架残留，本项目未使用；实际部署路径是 Docker Compose + GitHub Actions 构建镜像。
-
-## 关于 NestJS Observe
-
-`@nestjs/observe` 已列入依赖，但**源码中没有任何引用**，`app.module.ts` 里没有 `ObserveModule`，应用不会上报任何遥测数据。
-
-如需接入，这是需要主动执行的步骤：运行 `npx @nestjs/observe link` 并把 `OBSERVE_APP_KEY` / `OBSERVE_APP_SECRET` 写入 `.env`，再在 `app.module.ts` 的 `imports` 中挂载 `ObserveModule`。具体写法请查该包自身文档，本仓库没有示例。
+实际部署路径是 Docker Compose + GitHub Actions 构建镜像；应用不发送遥测数据。
 
 ## 更多
 

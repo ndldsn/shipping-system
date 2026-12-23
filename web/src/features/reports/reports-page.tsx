@@ -58,8 +58,8 @@ export function ReportsPage() {
       <div className='grid grid-cols-2 gap-3 md:grid-cols-5'>
         {[
           { label: '成交单量', value: data?.orders.total ?? 0, sub: `取消 ${data?.orders.cancelled ?? 0}` },
-          { label: '金额', value: `¥${(data?.funds.received ?? 0).toFixed(0)}`, sub: `${data?.funds.paymentCount ?? 0} 单` },
-          { label: '成本', value: `¥${(data?.funds.cost ?? 0).toFixed(0)}`, sub: `${data?.funds.reportCount ?? 0} 单` },
+          { label: '金额', value: `¥${(data?.funds.received ?? 0).toFixed(0)}`, sub: `${data?.orders.total ?? 0} 单` },
+          { label: '成本', value: `¥${(data?.funds.cost ?? 0).toFixed(0)}`, sub: '按明细成本快照' },
           { label: '退款额', value: `¥${(data?.funds.refund ?? 0).toFixed(0)}`, sub: `${data?.funds.refundCount ?? 0} 单` },
           { label: '毛利', value: `¥${(data?.funds.profit ?? 0).toFixed(0)}`, sub: `运费 ¥${(data?.funds.freight ?? 0).toFixed(0)}` },
         ].map((k) => (

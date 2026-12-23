@@ -19,6 +19,11 @@ server/uploads/
 
 # 日志 / 缓存 / 系统
 *.log
+coverage/
+**/coverage/
+.worktrees/
+.box-agent/
+.box-agent-scratch/
 **/.vite/
 **/.tanstack/tmp/
 **/tsconfig*.tsbuildinfo

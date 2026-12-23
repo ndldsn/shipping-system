@@ -34,6 +34,11 @@ const STATUS_FILTERS = [
   { value: '', label: '全部' },
   { value: 'PENDING_CONFIRM', label: '待确认' },
   { value: 'STALL_PREPARING', label: '档口备货中' },
+  { value: 'PARTIALLY_SHIPPED', label: '部分发货' },
+  { value: 'SHIPPED', label: '已发货' },
+  { value: 'RECEIVED', label: '已签收' },
+  { value: 'LOGISTICS_EXCEPTION', label: '物流异常' },
+  { value: 'AFTER_SALE', label: '售后' },
   { value: 'QC_PASSED', label: '待发货（历史质检）' },
   { value: 'OUT_OF_STOCK', label: '缺货' },
   { value: 'CANCELLED', label: '已取消' },
@@ -41,7 +46,14 @@ const STATUS_FILTERS = [
 ]
 
 /** 货物已交客户 / 进入售后的状态不可删除（与后端删除校验一致） */
-const NON_DELETABLE_STATUSES = ['SHIPPED', 'RECEIVED', 'LOGISTICS_EXCEPTION', 'AFTER_SALE']
+const NON_DELETABLE_STATUSES = [
+  'SHIPPED',
+  'RECEIVED',
+  'PARTIALLY_SHIPPED',
+  'LOGISTICS_EXCEPTION',
+  'AFTER_SALE',
+  'REFUNDED',
+]
 
 export function OrdersListPage() {
   const search = useSearch({ strict: false }) as { q?: string }
@@ -52,6 +64,12 @@ export function OrdersListPage() {
   const [express, setExpress] = useState('')
   const [color, setColor] = useState('')
   const [size, setSize] = useState('')
+  const [pageSize, setPageSize] = useState(20)
+  const filterKey = JSON.stringify([q, status, range?.from, range?.to, stall, express, color, size, pageSize])
+  const [pager, setPager] = useState({ key: filterKey, page: 1 })
+  // 筛选条件变化时自动回到第 1 页（不在 effect 里 setState）
+  const page = pager.key === filterKey ? pager.page : 1
+  const setPage = (next: number) => setPager({ key: filterKey, page: next })
   const [deleteTarget, setDeleteTarget] = useState<{ id: number; orderNo: string } | null>(null)
   const [expanded, setExpanded] = useState<number | null>(null)
   const qc = useQueryClient()
@@ -70,7 +88,7 @@ export function OrdersListPage() {
   })
 
   const { data, isLoading, refetch } = useQuery({
-    queryKey: ['orders', q, status, range?.from, range?.to, stall, express, color, size],
+    queryKey: ['orders', q, status, range?.from, range?.to, stall, express, color, size, page, pageSize],
     queryFn: () =>
       fetchOrders({
         q: q || undefined,
@@ -81,6 +99,8 @@ export function OrdersListPage() {
         express: express || undefined,
         color: color || undefined,
         size: size || undefined,
+        page,
+        pageSize,
       }),
   })
 
@@ -442,10 +462,44 @@ export function OrdersListPage() {
         })}
       </div>
 
-      <p className='text-xs text-muted-foreground'>
-        共 {data?.total ?? 0} 条
-        {range && ` · ${formatRangeLabel(range)}`}
-      </p>
+      <div className='flex flex-wrap items-center justify-between gap-2'>
+        <p className='text-xs text-muted-foreground'>
+          共 {data?.total ?? 0} 条 · 第 {page} /{' '}
+          {Math.max(1, Math.ceil((data?.total ?? 0) / pageSize))} 页
+          {range && ` · ${formatRangeLabel(range)}`}
+        </p>
+        <div className='flex items-center gap-2'>
+          <Select
+            value={String(pageSize)}
+            onValueChange={(v) => setPageSize(Number(v))}
+          >
+            <SelectTrigger className='h-8 w-[92px]'>
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              <SelectItem value='20'>20 条/页</SelectItem>
+              <SelectItem value='50'>50 条/页</SelectItem>
+              <SelectItem value='100'>100 条/页</SelectItem>
+            </SelectContent>
+          </Select>
+          <Button
+            variant='outline'
+            size='sm'
+            disabled={page <= 1}
+            onClick={() => setPage(page - 1)}
+          >
+            上一页
+          </Button>
+          <Button
+            variant='outline'
+            size='sm'
+            disabled={page >= Math.max(1, Math.ceil((data?.total ?? 0) / pageSize))}
+            onClick={() => setPage(page + 1)}
+          >
+            下一页
+          </Button>
+        </div>
+      </div>
 
       <ConfirmDialog
         open={deleteTarget !== null}

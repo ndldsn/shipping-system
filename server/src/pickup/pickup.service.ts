@@ -1,4 +1,8 @@
-import { BadRequestException, Injectable } from '@nestjs/common';
+import {
+  BadRequestException,
+  Injectable,
+  NotFoundException,
+} from '@nestjs/common';
 import type { Prisma } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service.js';
 import { CreatePickupRecordDto } from './dto/create-pickup-record.dto.js';
@@ -62,10 +66,10 @@ export class PickupService {
     if (query.dateFrom || query.dateTo) {
       where.createdAt = {
         ...(query.dateFrom
-          ? { gte: new Date(`${query.dateFrom}T00:00:00`) }
+          ? { gte: this.parseDate(query.dateFrom, false) }
           : {}),
         ...(query.dateTo
-          ? { lte: new Date(`${query.dateTo}T23:59:59.999`) }
+          ? { lte: this.parseDate(query.dateTo, true) }
           : {}),
       };
     }
@@ -81,9 +85,10 @@ export class PickupService {
    * 有数量的记录：pickedQty 置为 quantity（或 0），picked 随之同步。
    */
   async updatePicked(id: number, picked: boolean) {
-    const current = await this.prisma.pickupRecord.findUniqueOrThrow({
+    const current = await this.prisma.pickupRecord.findUnique({
       where: { id },
     });
+    if (!current) throw new NotFoundException('自提记录不存在');
     const qty = current.quantity;
     const record = await this.prisma.pickupRecord.update({
       where: { id },
@@ -127,9 +132,10 @@ export class PickupService {
    * 无数量记录不支持按件设置，退回为布尔语义。
    */
   async updatePickedQty(id: number, pickedQty: number) {
-    const current = await this.prisma.pickupRecord.findUniqueOrThrow({
+    const current = await this.prisma.pickupRecord.findUnique({
       where: { id },
     });
+    if (!current) throw new NotFoundException('自提记录不存在');
     if (current.quantity == null) {
       throw new BadRequestException('该记录未填写数量，无法按件标记已提');
     }
@@ -145,6 +151,10 @@ export class PickupService {
   }
 
   async remove(id: number) {
+    const existing = await this.prisma.pickupRecord.findUnique({
+      where: { id },
+    });
+    if (!existing) throw new NotFoundException('自提记录不存在');
     await this.prisma.pickupRecord.delete({ where: { id } });
     return { id, deleted: true };
   }
@@ -193,5 +203,14 @@ export class PickupService {
       address2: r.address2 || null,
       createdAt: r.createdAt,
     };
+  }
+
+  /** 解析 YYYY-MM-DD；非法值返回 400，避免 Prisma Invalid Date 500 */
+  private parseDate(value: string, endOfDay: boolean): Date {
+    const date = new Date(`${value}T${endOfDay ? '23:59:59.999' : '00:00:00'}`);
+    if (Number.isNaN(date.getTime())) {
+      throw new BadRequestException(`日期格式不正确：${value}，需为 YYYY-MM-DD`);
+    }
+    return date;
   }
 }

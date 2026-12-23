@@ -1,4 +1,5 @@
 import {
+  IsDate,
   IsIn,
   IsInt,
   IsNumber,
@@ -7,6 +8,7 @@ import {
   MaxLength,
   Min,
 } from 'class-validator';
+import { Type } from 'class-transformer';
 
 /** 签收回访 */
 export class CreateRevisitDto {
@@ -19,6 +21,8 @@ export class CreateRevisitDto {
   note?: string;
 
   @IsOptional()
+  @Type(() => Date)
+  @IsDate()
   contactedAt?: Date;
 }
 
@@ -112,4 +116,16 @@ export class ListAftersalesDto {
   @IsOptional()
   @IsString()
   type?: string;
+
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  page?: number;
+
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  pageSize?: number;
 }

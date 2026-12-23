@@ -50,6 +50,9 @@ model Product {
 
   orders     SalesOrder[]
   orderItems SalesOrderItem[]
+
+  @@index([status])
+  @@index([stallId])
 }
 
 /// 客户档案 + 地址簿
@@ -69,6 +72,9 @@ model Customer {
   updatedAt DateTime @updatedAt
 
   orders SalesOrder[]
+
+  @@index([phone])
+  @@index([wechat])
 }
 
 model SalesOrder {
@@ -126,6 +132,10 @@ model SalesOrder {
 
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
+
+  @@index([status, createdAt])
+  @@index([createdAt])
+  @@index([customerId])
 }
 
 /// 订单款式明细：一张订单可含多款（一客户一单）
@@ -157,8 +167,13 @@ model SalesOrderItem {
   createdAt     DateTime      @default(now())
   /// 该款式到货质检记录（一款一条）
   receivingQcs  ReceivingQc[]
+
+  @@index([orderId])
+  @@index([productId])
+  @@index([productName])
 }
 
+/// 历史收款表：收款环节已下线，无写入接口，仅保留历史数据与订单删除清理
 model Payment {
   id         Int         @id @default(autoincrement())
   orderId    Int?
@@ -217,8 +232,13 @@ model LogisticsLeg {
   note             String?
   createdAt        DateTime   @default(now())
   updatedAt        DateTime   @updatedAt
+
+  @@index([orderId])
+  @@index([legType, status])
+  @@index([trackingNo])
 }
 
+/// 历史质检表：到货/质检环节已下线，无写入接口，仅保留历史数据与订单删除清理
 model ReceivingQc {
   id             Int             @id @default(autoincrement())
   orderId        Int
@@ -336,6 +356,9 @@ model Aftersale {
   note              String?
   createdAt         DateTime   @default(now())
   updatedAt         DateTime   @updatedAt
+
+  @@index([orderId])
+  @@index([status])
 }
 
 /**
@@ -373,4 +396,6 @@ model PickupRecord {
   address2  String   @default("")
   /// 录入时间（作为时间筛选维度）
   createdAt DateTime @default(now())
+
+  @@index([createdAt])
 }

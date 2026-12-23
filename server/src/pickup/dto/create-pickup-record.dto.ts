@@ -1,5 +1,13 @@
-import { Type } from 'class-transformer';
-import { IsBoolean, IsInt, IsOptional, IsString, Max, MaxLength } from 'class-validator';
+import { Transform, Type } from 'class-transformer';
+import {
+  IsBoolean,
+  IsInt,
+  IsOptional,
+  IsString,
+  Max,
+  MaxLength,
+  Min,
+} from 'class-validator';
 
 /** 新建档口自提记录：全部字段可留空（手工录入，不做必填校验） */
 export class CreatePickupRecordDto {
@@ -31,12 +39,15 @@ export class CreatePickupRecordDto {
   @IsOptional()
   @Type(() => Number)
   @IsInt()
+  @Min(0)
   @Max(100000)
   quantity?: number | null;
 
   /** 是否已提 */
   @IsOptional()
-  @Type(() => Boolean)
+  @Transform(({ value }) =>
+    value === true || value === 'true' || value === 1 || value === '1',
+  )
   @IsBoolean()
   picked?: boolean;
 

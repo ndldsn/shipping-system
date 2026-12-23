@@ -297,7 +297,7 @@ export function isLikelyName(s: string): boolean {
   return true
 }
 
-export interface ParsedAddress {
+interface ParsedAddress {
   receiverName: string
   receiverPhone: string
   province: string

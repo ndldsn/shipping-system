@@ -1,4 +1,5 @@
 import { useLayout } from '@/context/layout-provider'
+import { useAuthStore } from '@/stores/auth-store'
 import {
   Sidebar,
   SidebarContent,
@@ -15,6 +16,8 @@ import { TeamSwitcher } from './team-switcher'
 
 export function AppSidebar() {
   const { collapsible, variant } = useLayout()
+  const user = useAuthStore((state) => state.auth.user)
+  const displayName = user?.role?.includes('admin') ? '管理员' : '用户'
   return (
     <Sidebar collapsible={collapsible} variant={variant}>
       <SidebarHeader>
@@ -31,7 +34,13 @@ export function AppSidebar() {
       </SidebarContent>
       <SidebarFooter>
         <SidebarSponsors />
-        <NavUser user={sidebarData.user} />
+        <NavUser
+          user={{
+            ...sidebarData.user,
+            name: displayName,
+            email: user?.email ?? sidebarData.user.email,
+          }}
+        />
       </SidebarFooter>
       <SidebarRail />
     </Sidebar>

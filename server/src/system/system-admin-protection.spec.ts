@@ -4,7 +4,7 @@ import { NestFactory } from '@nestjs/core';
 import * as bcrypt from 'bcryptjs';
 import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { copyFileSync, mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import request from 'supertest';
@@ -140,13 +140,12 @@ describe('高风险系统入口的管理员权限', () => {
     const setting = await prisma.setting.findUnique({ where: { key: 'prefixOrder' } });
     expect(setting).toBeNull();
 
-    // 恢复：403 且原库数据不变；先把当前库复制为上传文件
-    const upload = join(tempDir, 'user-upload.db');
-    copyFileSync(dbPath, upload);
+    // 恢复：403 且原库数据不变
     const restore = await api()
       .post('/api/system/restore')
       .set('Authorization', userToken)
-      .attach('file', upload, { filename: 'user-upload.db' });
+      // 用小 buffer 避免服务端在 403 提前拒绝时客户端仍在写大文件导致 ECONNABORTED
+      .attach('file', Buffer.from('x'), { filename: 'user-upload.db' });
     expect(restore.status).toBe(403);
     expect(messageOf(restore.body)).toContain('权限不足');
 

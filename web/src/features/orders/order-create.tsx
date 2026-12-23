@@ -348,7 +348,7 @@ export function OrderCreatePage() {
     isError: matchError,
     refetch: refetchMatch,
   } = useQuery({
-    queryKey: ['products', 'match', hSource, hCategory, hMaterial],
+    queryKey: ['products', 'match', hSource, hCategory, hMaterial, matchKey, matchParams],
     queryFn: async ({ signal }) => ({
       key: matchKey,
       ...(await fetchMatchingProducts(matchParams, signal)),
@@ -399,6 +399,7 @@ export function OrderCreatePage() {
     onError: () => toast.error('创建失败，请检查必填项'),
   })
 
+  // eslint-disable-next-line react-hooks/incompatible-library -- react-hook-form watch 无法安全 memoize
   const quantity = form.watch('quantity')
   const dropshipPrice = form.watch('dropshipPrice')
   const freight = form.watch('freight')
@@ -478,6 +479,10 @@ export function OrderCreatePage() {
 
   // 进入多款模式：新增一条款式填写项（第 2 款），并把填充目标指向该款
   function addLine() {
+    if (extraLines.length + 2 > 20) {
+      toast.error('单笔订单最多 20 款')
+      return
+    }
     const newTarget = extraLines.length + 2
     setExtraLines((prev) => [...prev, newLine(nextLineKey)])
     setNextLineKey((k) => k + 1)

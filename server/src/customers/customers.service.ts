@@ -1,4 +1,8 @@
-import { Injectable, NotFoundException } from '@nestjs/common';
+import {
+  BadRequestException,
+  Injectable,
+  NotFoundException,
+} from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service.js';
 import { CreateCustomerDto } from './dto/create-customer.dto.js';
@@ -46,6 +50,14 @@ export class CustomersService {
   async remove(id: number) {
     const customer = await this.prisma.customer.findUnique({ where: { id } });
     if (!customer) throw new NotFoundException('客户不存在');
+    const orderCount = await this.prisma.salesOrder.count({
+      where: { customerId: id },
+    });
+    if (orderCount > 0) {
+      throw new BadRequestException(
+        '该客户已关联订单，删除会把历史订单的客户关联置空。请保留客户档案或先处理订单',
+      );
+    }
     return this.prisma.customer.delete({ where: { id } });
   }
 }

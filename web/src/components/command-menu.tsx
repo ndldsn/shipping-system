@@ -41,10 +41,6 @@ export function CommandMenu() {
     return () => clearTimeout(t)
   }, [query])
 
-  React.useEffect(() => {
-    if (!open) setQuery('')
-  }, [open])
-
   const { data } = useQuery({
     queryKey: ['global-search', debounced],
     queryFn: () => globalSearch(debounced),
@@ -53,6 +49,8 @@ export function CommandMenu() {
 
   const runCommand = React.useCallback(
     (command: () => unknown) => {
+      setQuery('')
+      setDebounced('')
       setOpen(false)
       command()
     },
@@ -86,7 +84,13 @@ export function CommandMenu() {
     <CommandDialog
       modal
       open={open}
-      onOpenChange={setOpen}
+      onOpenChange={(next) => {
+        setOpen(next)
+        if (!next) {
+          setQuery('')
+          setDebounced('')
+        }
+      }}
       shouldFilter={false}
       title='全局搜索'
       description='搜订单 / 运单 / 商品 / 客户 / 档口 / 菜单'

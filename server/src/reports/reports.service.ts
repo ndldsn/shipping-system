@@ -46,13 +46,20 @@ export class ReportsService {
           _sum: { refundAmount: true },
           _count: { _all: true },
         }),
-        this.prisma.salesOrder.groupBy({
-          by: ['productName', 'productName'],
-          where: { createdAt: { gte: since }, status: { not: OrderStatus.CANCELLED } },
-          _sum: { quantity: true, quoteAmount: true },
-          _count: { _all: true },
-          orderBy: { _sum: { quoteAmount: 'desc' } },
-          take: 10,
+        // 按明细聚合：多款订单不能把整单金额都算到首款
+        this.prisma.salesOrderItem.findMany({
+          where: {
+            order: {
+              createdAt: { gte: since },
+              status: { not: OrderStatus.CANCELLED },
+            },
+          },
+          select: {
+            productName: true,
+            quantity: true,
+            dropshipPrice: true,
+            orderId: true,
+          },
         }),
         // 档口供货：按明细款式档案所属档口聚合
         this.prisma.salesOrderItem.findMany({
@@ -76,9 +83,33 @@ export class ReportsService {
       (sum, it) => sum + it.costPrice * it.quantity,
       0,
     );
-    const payable = ordersAgg._sum.quoteAmount ?? 0;
     const freight = ordersAgg._sum.freight ?? 0;
     const refund = refundAgg._sum.refundAmount ?? 0;
+    const topProductsMap = new Map<
+      string,
+      { orders: Set<number>; quantity: number; amount: number }
+    >();
+    for (const it of productRows) {
+      const cur =
+        topProductsMap.get(it.productName) ?? {
+          orders: new Set<number>(),
+          quantity: 0,
+          amount: 0,
+        };
+      cur.orders.add(it.orderId);
+      cur.quantity += it.quantity;
+      cur.amount += it.dropshipPrice * it.quantity;
+      topProductsMap.set(it.productName, cur);
+    }
+    const topProducts = [...topProductsMap.entries()]
+      .map(([productName, v]) => ({
+        productName,
+        orders: v.orders.size,
+        quantity: v.quantity,
+        amount: Number(v.amount.toFixed(2)),
+      }))
+      .sort((a, b) => b.amount - a.amount)
+      .slice(0, 10);
 
     return {
       days,
@@ -94,20 +125,12 @@ export class ReportsService {
       funds: {
         received: Number(received.toFixed(2)),
         cost: Number(cost.toFixed(2)),
-        payable: Number(payable.toFixed(2)),
         freight: Number(freight.toFixed(2)),
         refund: Number(refund.toFixed(2)),
         profit: Number((received - cost - freight - refund).toFixed(2)),
-        paymentCount: ordersAgg._count._all,
-        reportCount: costRows.length,
         refundCount: refundAgg._count._all,
       },
-      topProducts: productRows.map((r) => ({
-        productName: r.productName,
-        orders: r._count._all,
-        quantity: r._sum.quantity ?? 0,
-        amount: Number((r._sum.quoteAmount ?? 0).toFixed(2)),
-      })),
+      topProducts,
       stalls: (() => {
         const agg = new Map<string, { lines: number; quantity: number; cost: number }>();
         for (const it of stallRows) {

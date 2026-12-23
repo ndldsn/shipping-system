@@ -10,6 +10,7 @@ import {
   UseGuards,
 } from '@nestjs/common';
 import { Type } from 'class-transformer';
+import { Transform } from 'class-transformer';
 import { IsBoolean, IsInt, IsOptional, Max, Min } from 'class-validator';
 import { JwtAuthGuard } from '../auth/jwt-auth.guard.js';
 import { CreatePickupRecordDto } from './dto/create-pickup-record.dto.js';
@@ -21,6 +22,9 @@ import { PickupService } from './pickup.service.js';
 
 class MarkPickupDto {
   @IsOptional()
+  @Transform(({ value }) =>
+    value === true || value === 'true' || value === 1 || value === '1',
+  )
   @IsBoolean()
   picked?: boolean;
 }

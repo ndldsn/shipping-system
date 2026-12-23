@@ -7,6 +7,7 @@ import type { Prisma } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.service.js';
 import { CreatePickupRecordDto } from './dto/create-pickup-record.dto.js';
 import { ListPickupRecordDto } from './dto/list-pickup-record.dto.js';
+import { UpdatePickupRecordDto } from './dto/update-pickup-record.dto.js';
 
 /** 档口自提：纯手工录入的独立记录，与订单/款式档案完全解耦 */
 @Injectable()
@@ -157,6 +158,19 @@ export class PickupService {
     if (!existing) throw new NotFoundException('自提记录不存在');
     await this.prisma.pickupRecord.delete({ where: { id } });
     return { id, deleted: true };
+  }
+
+  /** 编辑备注（空字符串表示清空） */
+  async update(id: number, dto: UpdatePickupRecordDto) {
+    const existing = await this.prisma.pickupRecord.findUnique({
+      where: { id },
+    });
+    if (!existing) throw new NotFoundException('自提记录不存在');
+    const record = await this.prisma.pickupRecord.update({
+      where: { id },
+      data: dto.remark !== undefined ? { remark: dto.remark ?? '' } : {},
+    });
+    return this.serialize(record);
   }
 
   /** 批量删除（收起的档口组一次性删除组内全部记录） */

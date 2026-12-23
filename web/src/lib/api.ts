@@ -1105,6 +1105,18 @@ export async function deletePickupRecord(id: number) {
   return data
 }
 
+/** 编辑自提记录备注（传空字符串清空） */
+export async function updatePickupRecord(
+  id: number,
+  payload: { remark?: string }
+) {
+  const { data } = await api.patch<PickupRecord>(
+    `/pickup/records/${id}`,
+    payload
+  )
+  return data
+}
+
 /** 批量删除记录（收起的档口组一键删除） */
 export async function deletePickupRecordsBatch(ids: number[]) {
   const { data } = await api.post<{ deleted: number }>(

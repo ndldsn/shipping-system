@@ -5,6 +5,7 @@ import {
   Get,
   Param,
   ParseIntPipe,
+  Patch,
   Post,
   Query,
   UseGuards,
@@ -18,6 +19,7 @@ import { CreatePickupRecordsBatchDto } from './dto/create-pickup-records-batch.d
 import { DeletePickupBatchDto } from './dto/delete-pickup-batch.dto.js';
 import { ListPickupRecordDto } from './dto/list-pickup-record.dto.js';
 import { MarkPickupBatchDto } from './dto/mark-pickup-batch.dto.js';
+import { UpdatePickupRecordDto } from './dto/update-pickup-record.dto.js';
 import { PickupService } from './pickup.service.js';
 
 class MarkPickupDto {
@@ -95,5 +97,14 @@ export class PickupController {
   @Delete('records/:id')
   remove(@Param('id', ParseIntPipe) id: number) {
     return this.pickup.remove(id);
+  }
+
+  /** 编辑记录备注 */
+  @Patch('records/:id')
+  update(
+    @Param('id', ParseIntPipe) id: number,
+    @Body() dto: UpdatePickupRecordDto,
+  ) {
+    return this.pickup.update(id, dto);
   }
 }

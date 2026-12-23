@@ -7,9 +7,12 @@ import {
   Copy,
   MapPin,
   Package,
+  Pencil,
   Plus,
   Store,
   Trash2,
+  Check,
+  X,
 } from 'lucide-react'
 import { toast } from 'sonner'
 import {
@@ -23,6 +26,7 @@ import {
   markPickupRecord,
   markPickupRecordQty,
   markPickupRecordsBatch,
+  updatePickupRecord,
   type PickupRecord,
   type Product,
   type Stall,
@@ -327,6 +331,16 @@ export function PickupPage() {
     onSuccess: () => {
       toast.success('已删除该记录')
       setConfirmDel(null)
+      qc.invalidateQueries({ queryKey: ['pickup-records'] })
+    },
+    onError: (e: Error) => toast.error(e.message),
+  })
+
+  const updateRemarkMutation = useMutation({
+    mutationFn: ({ id, remark }: { id: number; remark: string }) =>
+      updatePickupRecord(id, { remark }),
+    onSuccess: (_data, vars) => {
+      toast.success(vars.remark ? '备注已更新' : '备注已清空')
       qc.invalidateQueries({ queryKey: ['pickup-records'] })
     },
     onError: (e: Error) => toast.error(e.message),
@@ -738,8 +752,20 @@ export function PickupPage() {
                               <TableCell className='text-xs whitespace-nowrap text-muted-foreground'>
                                 {fmtTime(r.createdAt)}
                               </TableCell>
-                              <TableCell className='max-w-[180px] text-xs text-muted-foreground'>
-                                {r.remark || '—'}
+                              <TableCell
+                                className='max-w-[180px] text-xs text-muted-foreground'
+                                onClick={(e) => e.stopPropagation()}
+                              >
+                                <EditableRemark
+                                  value={r.remark}
+                                  disabled={updateRemarkMutation.isPending}
+                                  onSave={(remark) =>
+                                    updateRemarkMutation.mutate({
+                                      id: r.id,
+                                      remark,
+                                    })
+                                  }
+                                />
                               </TableCell>
                               <TableCell
                                 className='text-right'
@@ -818,8 +844,20 @@ export function PickupPage() {
                                   <TableCell className='text-xs whitespace-nowrap text-muted-foreground'>
                                     {fmtTime(r.createdAt)}
                                   </TableCell>
-                                  <TableCell className='max-w-[180px] text-xs text-muted-foreground'>
-                                    {r.remark || '—'}
+                                  <TableCell
+                                    className='max-w-[180px] text-xs text-muted-foreground'
+                                    onClick={(e) => e.stopPropagation()}
+                                  >
+                                    <EditableRemark
+                                      value={r.remark}
+                                      disabled={updateRemarkMutation.isPending}
+                                      onSave={(remark) =>
+                                        updateRemarkMutation.mutate({
+                                          id: r.id,
+                                          remark,
+                                        })
+                                      }
+                                    />
                                   </TableCell>
                                   <TableCell />
                                 </TableRow>
@@ -834,12 +872,16 @@ export function PickupPage() {
                           confirming={confirmDel === r.id}
                           pendingMark={markMutation.isPending}
                           pendingDel={deleteMutation.isPending}
+                          pendingRemark={updateRemarkMutation.isPending}
                           onTogglePicked={(v) =>
                             markMutation.mutate({ id: r.id, picked: !!v })
                           }
                           onDelete={() => setConfirmDel(r.id)}
                           onConfirmDelete={() => deleteMutation.mutate(r.id)}
                           onCancelDelete={() => setConfirmDel(null)}
+                          onUpdateRemark={(remark) =>
+                            updateRemarkMutation.mutate({ id: r.id, remark })
+                          }
                         />
                       )
                     }
@@ -998,6 +1040,7 @@ export function PickupPage() {
                               confirming={confirmDel === r.id}
                               pendingMark={markMutation.isPending}
                               pendingDel={deleteMutation.isPending}
+                              pendingRemark={updateRemarkMutation.isPending}
                               onTogglePicked={(v) =>
                                 markMutation.mutate({ id: r.id, picked: !!v })
                               }
@@ -1006,6 +1049,12 @@ export function PickupPage() {
                                 deleteMutation.mutate(r.id)
                               }
                               onCancelDelete={() => setConfirmDel(null)}
+                              onUpdateRemark={(remark) =>
+                                updateRemarkMutation.mutate({
+                                  id: r.id,
+                                  remark,
+                                })
+                              }
                             />
                           ))}
                       </Fragment>
@@ -1371,6 +1420,91 @@ function StallPicker({
   )
 }
 
+/** 行内备注：点铅笔进入编辑，Enter/勾保存，Esc/叉取消 */
+function EditableRemark({
+  value,
+  disabled,
+  onSave,
+}: {
+  value: string | null
+  disabled: boolean
+  onSave: (remark: string) => void
+}) {
+  const [editing, setEditing] = useState(false)
+  const [text, setText] = useState(value ?? '')
+
+  function startEdit() {
+    setText(value ?? '')
+    setEditing(true)
+  }
+
+  function save() {
+    onSave(text.trim())
+    setEditing(false)
+  }
+
+  if (!editing) {
+    return (
+      <div className='flex items-center gap-1'>
+        <span className='truncate'>{value || '—'}</span>
+        <Button
+          size='sm'
+          variant='ghost'
+          className='h-6 w-6 shrink-0 p-0 text-muted-foreground'
+          onClick={startEdit}
+          disabled={disabled}
+          title='编辑备注'
+          aria-label='编辑备注'
+        >
+          <Pencil className='size-3.5' />
+        </Button>
+      </div>
+    )
+  }
+
+  return (
+    <div className='flex items-center gap-1'>
+      <Input
+        className='h-7 w-[150px] text-xs'
+        value={text}
+        maxLength={200}
+        autoFocus
+        onChange={(e) => setText(e.target.value)}
+        onKeyDown={(e) => {
+          if (e.key === 'Enter') {
+            e.preventDefault()
+            save()
+          } else if (e.key === 'Escape') {
+            e.preventDefault()
+            setEditing(false)
+          }
+        }}
+      />
+      <Button
+        size='sm'
+        variant='ghost'
+        className='h-6 w-6 shrink-0 p-0'
+        onClick={save}
+        disabled={disabled}
+        title='保存备注'
+        aria-label='保存备注'
+      >
+        <Check className='size-3.5' />
+      </Button>
+      <Button
+        size='sm'
+        variant='ghost'
+        className='h-6 w-6 shrink-0 p-0 text-muted-foreground'
+        onClick={() => setEditing(false)}
+        title='取消编辑'
+        aria-label='取消编辑'
+      >
+        <X className='size-3.5' />
+      </Button>
+    </div>
+  )
+}
+
 /** 记录已提标记：统一为圆圈勾选，点击即标记已提 / 撤销已提 */
 function PickupRow({
   record: r,
@@ -1378,10 +1512,12 @@ function PickupRow({
   confirming,
   pendingMark,
   pendingDel,
+  pendingRemark,
   onTogglePicked,
   onDelete,
   onConfirmDelete,
   onCancelDelete,
+  onUpdateRemark,
 }: {
   record: PickupRecord
   /** 作为档口分组的子行（缩进显示） */
@@ -1389,10 +1525,12 @@ function PickupRow({
   confirming: boolean
   pendingMark: boolean
   pendingDel: boolean
+  pendingRemark: boolean
   onTogglePicked: (v: boolean) => void
   onDelete: () => void
   onConfirmDelete: () => void
   onCancelDelete: () => void
+  onUpdateRemark: (remark: string) => void
 }) {
   const done = r.picked
 
@@ -1456,8 +1594,15 @@ function PickupRow({
       <TableCell className='text-xs whitespace-nowrap text-muted-foreground'>
         {fmtTime(r.createdAt)}
       </TableCell>
-      <TableCell className='max-w-[180px] text-xs text-muted-foreground'>
-        {r.remark || '—'}
+      <TableCell
+        className='max-w-[180px] text-xs text-muted-foreground'
+        onClick={(e) => e.stopPropagation()}
+      >
+        <EditableRemark
+          value={r.remark}
+          disabled={pendingRemark}
+          onSave={onUpdateRemark}
+        />
       </TableCell>
       <TableCell className='text-right'>
         {confirming ? (
